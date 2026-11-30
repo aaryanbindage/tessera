@@ -6,6 +6,7 @@
 //   +lat=<cycles>    memory base latency (default 3)
 //   +jitter=<cycles> extra random latency 0..jitter (default 0)
 //   +seed=<n>        random seed for jitter
+//   +stall=<pct>     percent of cycles the memory refuses new requests (default 0)
 //   +maxcycles=<n>   timeout (default 200000)
 `timescale 1ns/1ps
 module tb_tcu #(
@@ -52,7 +53,9 @@ module tb_tcu #(
 
   logic [31:0]      gmem [0:GMEM_WORDS-1];
   logic [31:0]      prog [0:IMEM_DEPTH-1];
-  int               lat = 3, jitter = 0, seed = 1;
+  int               lat = 3, jitter = 0, seed = 1, stall = 0;
+  logic             stall_now = 1'b0;
+  bit               trace = 0;
 
   longint           q_due   [0:QD-1];
   logic             q_we    [0:QD-1];
@@ -63,7 +66,9 @@ module tb_tcu #(
   int               q_head = 0, q_tail = 0, q_cnt = 0;
   longint           now = 0, last_due = 0;
 
-  assign mem_req_ready = (q_cnt < QD);
+  assign mem_req_ready = (q_cnt < QD) && !stall_now;
+
+  always @(posedge clk) stall_now <= (stall > 0) && (($urandom % 100) < stall);
 
   always @(posedge clk) begin : memq
     int     pop, push;
@@ -90,6 +95,7 @@ module tb_tcu #(
       pop = 1;
     end
     if (mem_req_valid && mem_req_ready) begin
+      if (trace) $display("MEMREQ t=%0d we=%0d addr=%0d", now, mem_req_we, mem_req_addr);
       due = now + lat + ((jitter > 0) ? ($urandom % (jitter + 1)) : 0);
       if (due <= last_due) due = last_due + 1;
       last_due        <= due;
@@ -119,6 +125,8 @@ module tb_tcu #(
     void'($value$plusargs("lat=%d", lat));
     void'($value$plusargs("jitter=%d", jitter));
     void'($value$plusargs("seed=%d", seed));
+    void'($value$plusargs("stall=%d", stall));
+    trace = $test$plusargs("trace");
     void'($value$plusargs("maxcycles=%d", maxc));
     void'($urandom(seed));
 

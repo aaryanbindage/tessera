@@ -3,14 +3,17 @@
 // A multithreaded SIMD core: NWAVES waves share one LANES-wide datapath.
 // Pipeline is three stages, F (wave select + instruction fetch), E (decode,
 // register read, execute) and W (writeback). Each wave has at most one
-// instruction in flight, so there are no intra-wave hazards and no forwarding
-// network: other waves fill the pipeline instead, the same latency hiding
+// instruction in the F/E/W pipeline, so pipeline results never need
+// forwarding: other waves fill the pipeline instead, the same latency hiding
 // approach GPUs use. With 3 or more ready waves the quadrant issues one
 // instruction per cycle.
 //
 // Long-latency ops (global memory, MMA, FP add/mul/FMA) leave the pipeline and
-// park the wave until the unit completes. If a unit or the shared scratch is busy, the
-// instruction is replayed.
+// complete later, so one wave can have many in flight. A per-wave scoreboard
+// marks their destination registers pending; an instruction that names a
+// pending register is replayed (RAW and WAW). Operands are read at issue, so
+// there are no WAR hazards. A barrier waits until the wave has nothing in
+// flight. If a unit or the shared scratch is busy, the instruction is replayed.
 //
 // A compute unit (tcu_cu) holds NQUAD quadrants that share the tile scratch,
 // the memory port and barriers. Wave g of a launch runs on quadrant
@@ -76,6 +79,9 @@ module tcu_core #(
   logic [31:0]       sreg  [0:NWAVES*16-1];
   logic [VW-1:0]     vreg  [0:NWAVES*16-1];
   logic [NWAVES-1:0] active, ready, at_bar;
+  logic [15:0]       spend [0:NWAVES-1];   // scoreboard: scalar registers pending
+  logic [15:0]       vpend [0:NWAVES-1];   // scoreboard: vector registers pending
+  logic [7:0]        outst [0:NWAVES-1];   // long ops in flight, including stores
   logic [NWW-1:0]    nw_q;
   logic              running;
 
@@ -158,6 +164,15 @@ module tcu_core #(
     .cmp       (valu_cmp),
     .redsum    (valu_redsum)
   );
+
+  logic [15:0] sp_cur, vp_cur;
+  logic        hazard;
+
+  assign sp_cur = spend[f_wave];
+  assign vp_cur = vpend[f_wave];
+  assign hazard = sp_cur[ra] || sp_cur[rb] || sp_cur[rd] ||
+                  vp_cur[ra] || vp_cur[rb] || vp_cur[rd] ||
+                  (op == OP_MMA && vp_cur[{rd[3:1], 1'b1}]);
 
   logic             lsu_can_accept, lsu_idle, mxu_busy;
   logic             s_we, v_we, scr_op, scr_we_c, scr_load;
@@ -246,9 +261,18 @@ module tcu_core #(
       default: ;  // OP_NOP and unassigned opcodes
     endcase
 
+    // Scoreboard: wait for in-flight results this instruction names (any
+    // register field, conservatively), and for all of them at a barrier.
+    if (hazard || (op == OP_BAR && outst[f_wave] != 8'd0)) begin
+      {s_we, v_we, scr_op, scr_we_c, scr_load, lsu_go, mxu_go, fma_go} = '0;
+      {is_halt, is_bar, mask_we} = '0;
+      replay = 1'b1;
+    end
+
     // Another quadrant won the shared scratch this cycle: try again.
     if (scr_op && !scr_gnt) replay = 1'b1;
   end
+
 
   // ---------------------------------------------------------------- shared scratch port
   assign scr_req   = f_valid && scr_op;
@@ -402,6 +426,9 @@ module tcu_core #(
       perf_cycles  <= 32'd0;
       perf_instret <= 32'd0;
       for (int w = 0; w < NWAVES; w++) begin
+        spend[w]  <= '0;
+        vpend[w]  <= '0;
+        outst[w]  <= '0;
         pc[w]     <= '0;
         vmask[w]  <= '1;
         active[w] <= (w * NQUAD + QUAD_ID < int'(num_waves));
@@ -436,7 +463,7 @@ module tcu_core #(
         w_sres      <= s_res;
         w_vres      <= valu_y;
         w_lmask     <= cur_mask;
-        w_set_ready <= !(lsu_go || mxu_go || fma_go || is_halt);
+        w_set_ready <= !is_halt;
 
         if (mxu_go) begin
           mxu_wave <= f_wave;
@@ -463,16 +490,44 @@ module tcu_core #(
           else if (lsu_rd != 4'd0)
             sreg[{lsu_wave, lsu_rd}] <= lsu_rdata[31:0];
         end
-        ready[lsu_wave] <= 1'b1;
       end
       if (fma_done) begin
         vreg[{fma_wave, fma_rd}] <= lane_merge(vreg[{fma_wave, fma_rd}], fma_y, fma_lmask);
-        ready[fma_wave]          <= 1'b1;
       end
       if (mxu_done) begin
         vreg[{mxu_wave, mxu_rd}]        <= mxu_d_lo;
         vreg[{mxu_wave, mxu_rd | 4'd1}] <= mxu_d_hi;
-        ready[mxu_wave]                 <= 1'b1;
+      end
+
+      // scoreboard: set at issue, clear at completion
+      for (int w = 0; w < NWAVES; w++) begin
+        logic [15:0] s_set, s_clr, v_set, v_clr;
+        logic [7:0]  n_go, n_done;
+        {s_set, s_clr, v_set, v_clr} = '0;
+        n_go   = 8'(f_valid && WW'(w) == f_wave && (lsu_go || mxu_go || fma_go));
+        n_done = 8'(lsu_done && WW'(w) == lsu_wave) + 8'(fma_done && WW'(w) == fma_wave) +
+                 8'(mxu_done && WW'(w) == mxu_wave);
+        if (f_valid && WW'(w) == f_wave) begin
+          if (lsu_go && !lsu_we_c && lsu_wide_c)  v_set[rd] = 1'b1;
+          if (lsu_go && !lsu_we_c && !lsu_wide_c && rd != 4'd0) s_set[rd] = 1'b1;
+          if (fma_go) v_set[rd] = 1'b1;
+          if (mxu_go) begin
+            v_set[{rd[3:1], 1'b0}] = 1'b1;
+            v_set[{rd[3:1], 1'b1}] = 1'b1;
+          end
+        end
+        if (lsu_done && WW'(w) == lsu_wave && lsu_isload) begin
+          if (lsu_isvec) v_clr[lsu_rd] = 1'b1;
+          else           s_clr[lsu_rd] = 1'b1;
+        end
+        if (fma_done && WW'(w) == fma_wave) v_clr[fma_rd] = 1'b1;
+        if (mxu_done && WW'(w) == mxu_wave) begin
+          v_clr[mxu_rd]         = 1'b1;
+          v_clr[mxu_rd | 4'd1]  = 1'b1;
+        end
+        spend[w] <= (spend[w] & ~s_clr) | s_set;
+        vpend[w] <= (vpend[w] & ~v_clr) | v_set;
+        outst[w] <= outst[w] + n_go - n_done;
       end
 
       if (bar_release) at_bar <= '0;

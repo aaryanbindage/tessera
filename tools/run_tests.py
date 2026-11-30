@@ -131,6 +131,92 @@ def t_vadd_1wave(rng, c):
     return t_vadd(rng, c, waves=1)
 
 
+def t_vadd_unrolled(rng, c):
+    # One wave, unrolled 4x: eight loads in flight before the first add needs
+    # its operands. Measures what the scoreboard buys a single wave.
+    L = c.L
+    N = 32 * L
+    a = [rng.getrandbits(32) for _ in range(N)]
+    b = [rng.getrandbits(32) for _ in range(N)]
+    lines = [f"vldg v{1 + u}, [s1+{u * L}]" for u in range(4)]
+    lines += [f"vldg v{5 + u}, [s1+{N + u * L}]" for u in range(4)]
+    lines += [f"vadd v{9 + u}, v{1 + u}, v{5 + u}" for u in range(4)]
+    lines += [f"vstg v{9 + u}, [s1+{2 * N + u * L}]" for u in range(4)]
+    body = "\n".join("        " + ln for ln in lines)
+    asm = f"""
+        li   s1, 0
+        li   s4, {N}
+    loop:
+{body}
+        saddi s1, s1, {4 * L}
+        blt  s1, s4, loop
+        halt
+    """
+
+    def check(out):
+        return [f"C[{i}]" for i in range(N) if out[2 * N + i] != (a[i] + b[i]) & M32]
+    return asm, a + b, 1, check
+
+
+def t_global_exchange(rng, c):
+    # Wave w stores a vector to global memory, waits at the barrier, then loads
+    # its neighbour's (usually in another quadrant). The barrier must not
+    # release while a wave's stores are still in flight.
+    L, W = c.L, c.W
+    data = [rng.getrandbits(32) for _ in range(W * L)]
+    asm = f"""
+        sget s1, 0
+        sget s2, 1
+        li   s3, {L}
+        smul s4, s1, s3
+        vldg v1, [s4+0]
+        vstg v1, [s4+{W * L}]   # publish
+        bar
+        saddi s7, s1, 1
+        blt  s7, s2, nowrap
+        li   s7, 0
+    nowrap:
+        smul s7, s7, s3
+        vldg v2, [s7+{W * L}]   # neighbour's published vector
+        vstg v2, [s4+{2 * W * L}]
+        halt
+    """
+
+    def check(out):
+        return [f"wave {w}" for w in range(W)
+                for i in range(L) if out[2 * W * L + L * w + i] != data[L * ((w + 1) % W) + i]]
+    return asm, data, W, check
+
+
+def t_global_handoff(rng, c):
+    # Only wave 1 publishes, after a few loads, so it is the last to reach the
+    # barrier and its quadrant was the last granted the memory port. Wave 0
+    # then reads the published data. If the barrier released while the store
+    # was still queued, round-robin would send wave 0's load first.
+    L, W = c.L, c.W
+    data = [rng.getrandbits(32) for _ in range(L)]
+    asm = f"""
+        sget s1, 0
+        li   s2, 1
+        bne  s1, s2, sync
+        vldg v3, [s0+{L}]
+        vldg v3, [s0+{2 * L}]
+        vldg v1, [s0+0]
+        vstg v1, [s0+{4 * L}]   # publish, still queued when bar issues
+    sync:
+        bar
+        bne  s1, s0, done
+        vldg v2, [s0+{4 * L}]
+        vstg v2, [s0+{5 * L}]
+    done:
+        halt
+    """
+
+    def check(out):
+        return [f"lane {i}" for i in range(L) if out[5 * L + i] != data[i]]
+    return asm, data + [0] * (2 * L), W, check
+
+
 def t_dot_barrier(rng, c):
     L, W = c.L, c.W
     N = 4 * W * L
@@ -470,7 +556,10 @@ def t_fp_kernel(rng, c):
 DIRECTED = [
     ("vadd", t_vadd),
     ("vadd_1wave", t_vadd_1wave),
+    ("vadd_unrolled", t_vadd_unrolled),
     ("dot_barrier", t_dot_barrier),
+    ("global_exchange", t_global_exchange),
+    ("global_handoff", t_global_handoff),
     ("barrier_exchange", t_barrier_exchange),
     ("matmul_mma", t_matmul_mma),
     ("matmul_f16", t_matmul_f16),
@@ -479,6 +568,13 @@ DIRECTED = [
     ("scratch_rotation", t_scratch_rotation),
     ("fp_kernel", t_fp_kernel),
 ]
+
+
+# Slow-memory variants of these tests refuse most memory requests, to open
+# reordering windows between quadrants (percent of cycles not ready).
+HEAVY_STALL = {"global_exchange": 90, "global_handoff": 90}
+# The ordering race these open is timing-dependent; repeat with new seeds.
+REPEAT_SLOW = {"global_handoff": 16}
 
 
 # ---------------------------------------------------------------------------- random tests
@@ -575,7 +671,7 @@ def random_input(rng, n):
 
 # ---------------------------------------------------------------------------- runner
 
-def run_one(vvp, c, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=None):
+def run_one(vvp, c, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=None, stall=0):
     words = tvx.assemble(asm)
     if len(words) > IMEM_DEPTH:
         raise tvx.AsmError(f"program is {len(words)} words, imem holds {IMEM_DEPTH}")
@@ -590,7 +686,7 @@ def run_one(vvp, c, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=Non
 
     res = subprocess.run([find_tool("vvp"), "-n", vvp, f"+prog={prog_f}", f"+mem_in={min_f}",
                           f"+mem_out={mout_f}", f"+waves={nwaves}", f"+lat={lat}",
-                          f"+jitter={jitter}", f"+seed={rng.randint(1, 1 << 30)}",
+                          f"+jitter={jitter}", f"+stall={stall}", f"+seed={rng.randint(1, 1 << 30)}",
                           "+maxcycles=2000000"],
                          capture_output=True, text=True)
     log = res.stdout + res.stderr
@@ -626,10 +722,16 @@ def run_config(c, n_random, rng):
           f"({c.nquad * c.L} lanes, {c.W} waves per CU)")
     print(f"{'test':<26}{'waves':>6}{'cycles':>9}{'instr':>9}{'IPC':>7}  result")
     for name, fn in DIRECTED:
-        for lat, jit in ((3, 0), (20, 15)):
+        for lat, jit, stall in ((3, 0, 0), (20, 15, HEAVY_STALL.get(name, 40))):
             asm, mem, nw, check = fn(random.Random(rng.random()), c)
             tag = name + ("" if jit == 0 else "_slowmem")
-            ok, msg, cyc, ins = run_one(vvp, c, tag, asm, mem, nw, rng, lat, jit, check)
+            ok, msg, cyc, ins = run_one(vvp, c, tag, asm, mem, nw, rng, lat, jit, check, stall)
+            for _ in range(REPEAT_SLOW.get(name, 1) - 1 if jit else 0):
+                if not ok:
+                    break
+                asm, mem, nw, check = fn(random.Random(rng.random()), c)
+                ok, msg, _, _ = run_one(vvp, c, tag, asm, mem, nw, rng, rng.randint(1, 30),
+                                        rng.randint(0, 20), check, stall)
             results.append(ok)
             ipc = f"{ins / cyc:.2f}" if cyc else "-"
             print(f"{tag:<26}{nw:>6}{cyc:>9}{ins:>9}{ipc:>7}  {'PASS' if ok else 'FAIL ' + msg}",
@@ -640,7 +742,8 @@ def run_config(c, n_random, rng):
         nw = rng.randint(1, c.W)
         asm, in_words = random_program(rng, c, nw)
         ok, msg, cyc, ins = run_one(vvp, c, f"random_{i}", asm, random_input(rng, in_words), nw,
-                                    rng, lat=rng.randint(1, 12), jitter=rng.randint(0, 10))
+                                    rng, lat=rng.randint(1, 12), jitter=rng.randint(0, 10),
+                                    stall=rng.choice([0, 0, 20, 50]))
         results.append(ok)
         if not ok:
             fails += 1
