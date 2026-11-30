@@ -1,7 +1,8 @@
 # Generic gate-level synthesis of the TCU with Yosys.
 # Memories (instruction memory, register files, scratch banks) are kept as
 # $mem cells, standing in for SRAM macros; everything else maps to gates.
-read_verilog -sv -I rtl rtl/tcu_valu.sv rtl/tcu_mxu.sv rtl/tcu_scratch.sv rtl/tcu_lsu.sv rtl/tcu_core.sv
+plugin -i slang
+read_slang -I rtl --top tcu_core rtl/tcu_valu.sv rtl/tcu_mxu.sv rtl/tcu_scratch.sv rtl/tcu_lsu.sv rtl/tcu_core.sv
 hierarchy -check -top tcu_core
 proc
 flatten
