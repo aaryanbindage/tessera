@@ -1,0 +1,24 @@
+# Formal proof of the compute unit's memory arbiter: routing, capacity, fairness.
+#   sby -f formal/memarb.sby
+[tasks]
+prove_q4 prove q4
+prove_q3 prove q3
+cover_q4 cover q4
+
+[options]
+prove: mode prove
+prove: depth 10
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc boolector
+
+[script]
+plugin -i slang
+q4: read_slang -D FORMAL -G NQUAD=4 -G DEPTH=8 --top tcu_memarb tcu_memarb.sv
+q3: read_slang -D FORMAL -G NQUAD=3 -G DEPTH=6 --top tcu_memarb tcu_memarb.sv
+prep -top tcu_memarb
+
+[files]
+../rtl/tcu_memarb.sv

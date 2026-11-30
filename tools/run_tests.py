@@ -6,6 +6,7 @@ Directed tests additionally check results computed independently in Python.
 
 Two hardware configurations:
     quad   one quadrant, 8 lanes, 4 waves                       (fast)
+    cu4    4 quadrants x 8 lanes x 3 waves: arbitration, odd wave counts
     prod   production CU: 4 quadrants x 32 lanes x 12 waves      (slow)
 
     python tools/run_tests.py                          # both configs
@@ -29,10 +30,11 @@ BUILD = os.path.join(ROOT, "build")
 IMEM_DEPTH = 256
 M32 = 0xFFFFFFFF
 RTL = ["tcu_fpu.sv", "tcu_fma.sv", "tcu_fmau.sv", "tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv",
-       "tcu_core.sv", "tcu_cu.sv"]
+       "tcu_core.sv", "tcu_memarb.sv", "tcu_cu.sv"]
 
 CONFIGS = {
     "quad": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, random=40),
+    "cu4": dict(LANES=8, NWAVES=3, NQUAD=4, SCRATCH_WORDS=4096, GMEM_WORDS=16384, random=30),
     "prod": dict(LANES=32, NWAVES=12, NQUAD=4, SCRATCH_WORDS=65536, GMEM_WORDS=262144, random=6),
 }
 

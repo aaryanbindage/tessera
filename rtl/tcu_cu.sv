@@ -143,43 +143,28 @@ module tcu_cu #(
   );
 
   // ---------------------------------------------------------------- memory arbiter
-  localparam int RD = NQUAD * NWAVES;               // max transactions in flight
-  localparam int RW = (RD > 1) ? $clog2(RD) : 1;
-
-  logic [QW-1:0] mem_last;
-  logic [QW:0]   mem_pick;
+  // Formally verified in isolation (formal/memarb.sby): responses reach the
+  // quadrant that issued the request, and a waiting quadrant is served after
+  // at most NQUAD-1 others.
   logic [QW-1:0] mem_sel;
-  logic [QW-1:0] route [0:RD-1];
-  logic [RW-1:0] r_head, r_tail;
-  logic          fire;
 
-  assign mem_pick      = rr_pick(q_req_valid, mem_last);
-  assign mem_sel       = mem_pick[QW-1:0];
-  assign mem_req_valid = mem_pick[QW];
+  tcu_memarb #(.NQUAD(NQUAD), .DEPTH(NQUAD * NWAVES)) u_memarb (
+    .clk            (clk),
+    .rst            (rst),
+    .q_req_valid    (q_req_valid),
+    .q_req_ready    (q_req_ready),
+    .q_resp_valid   (q_resp_valid),
+    .sel            (mem_sel),
+    .mem_req_valid  (mem_req_valid),
+    .mem_req_ready  (mem_req_ready),
+    .mem_resp_valid (mem_resp_valid)
+  );
+
   assign mem_req_we    = q_req_we[mem_sel];
   assign mem_req_wide  = q_req_wide[mem_sel];
   assign mem_req_addr  = q_req_addr[mem_sel];
   assign mem_req_wdata = q_req_wdata[mem_sel];
   assign mem_req_wmask = q_req_wmask[mem_sel];
-  assign fire          = mem_req_valid && mem_req_ready;
-  assign q_req_ready   = fire ? (NQUAD'(1) << mem_sel) : '0;
-  assign q_resp_valid  = mem_resp_valid ? (NQUAD'(1) << route[r_head]) : '0;
-
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      mem_last <= '0;
-      r_head   <= '0;
-      r_tail   <= '0;
-    end else begin
-      if (fire) begin
-        mem_last      <= mem_sel;
-        route[r_tail] <= mem_sel;
-        r_tail        <= (r_tail == RW'(RD - 1)) ? '0 : r_tail + 1'b1;
-      end
-      if (mem_resp_valid)
-        r_head <= (r_head == RW'(RD - 1)) ? '0 : r_head + 1'b1;
-    end
-  end
 
   // ---------------------------------------------------------------- status
   always_comb begin

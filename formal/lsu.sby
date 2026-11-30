@@ -1,0 +1,24 @@
+# Formal proof of the load/store unit's queue, ordering and handshake.
+#   sby -f formal/lsu.sby
+[tasks]
+prove_d3 prove d3
+prove_d4 prove d4
+cover_d3 cover d3
+
+[options]
+prove: mode prove
+prove: depth 8
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc boolector
+
+[script]
+plugin -i slang
+d3: read_slang -D FORMAL -G LANES=2 -G DEPTH=3 -G TAGW=4 --top tcu_lsu tcu_lsu.sv
+d4: read_slang -D FORMAL -G LANES=2 -G DEPTH=4 -G TAGW=4 --top tcu_lsu tcu_lsu.sv
+prep -top tcu_lsu
+
+[files]
+../rtl/tcu_lsu.sv
