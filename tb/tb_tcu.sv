@@ -36,48 +36,63 @@ module tb_tcu;
   tcu_core #(.LANES(LANES), .NWAVES(NWAVES), .IMEM_DEPTH(IMEM_DEPTH)) dut (.*);
 
   // ---------------------------------------------------------------- memory model
+  // Pipelined memory: accepts one request per cycle, completes each after
+  // lat + random(0..jitter) cycles, and responds strictly in request order.
+  localparam int QD = 16;
+
   logic [31:0]      gmem [0:GMEM_WORDS-1];
   logic [31:0]      prog [0:IMEM_DEPTH-1];
   int               lat = 3, jitter = 0, seed = 1;
-  logic             m_busy = 1'b0;
-  int               m_cnt;
-  logic             m_we, m_wide;
-  logic [31:0]      m_addr;
-  logic [VW-1:0]    m_wdata;
-  logic [LANES-1:0] m_wmask;
 
-  assign mem_req_ready = !m_busy;
+  longint           q_due   [0:QD-1];
+  logic             q_we    [0:QD-1];
+  logic             q_wide  [0:QD-1];
+  logic [31:0]      q_addr  [0:QD-1];
+  logic [VW-1:0]    q_wdata [0:QD-1];
+  logic [LANES-1:0] q_wmask [0:QD-1];
+  int               q_head = 0, q_tail = 0, q_cnt = 0;
+  longint           now = 0, last_due = 0;
 
-  always @(posedge clk) begin
+  assign mem_req_ready = (q_cnt < QD);
+
+  always @(posedge clk) begin : memq
+    int     pop, push;
+    longint due;
+    pop  = 0;
+    push = 0;
+    now <= now + 1;
     mem_resp_valid <= 1'b0;
-    if (!m_busy && mem_req_valid) begin
-      m_busy  <= 1'b1;
-      m_cnt   <= lat + ((jitter > 0) ? ($urandom % (jitter + 1)) : 0);
-      m_we    <= mem_req_we;
-      m_wide  <= mem_req_wide;
-      m_addr  <= mem_req_addr;
-      m_wdata <= mem_req_wdata;
-      m_wmask <= mem_req_wmask;
-    end else if (m_busy) begin
-      if (m_cnt == 0) begin
-        m_busy         <= 1'b0;
-        mem_resp_valid <= 1'b1;
-        for (int i = 0; i < LANES; i++) begin
-          if (m_wide || i == 0) begin
-            if (m_we) begin
-              if (m_wmask[i]) gmem[(m_addr + i) % GMEM_WORDS] <= m_wdata[32*i +: 32];
-              mem_resp_rdata[32*i +: 32] <= 32'd0;
-            end else begin
-              mem_resp_rdata[32*i +: 32] <= gmem[(m_addr + i) % GMEM_WORDS];
-            end
-          end else begin
+    if (q_cnt > 0 && q_due[q_head] <= now) begin
+      for (int i = 0; i < LANES; i++) begin
+        if (q_wide[q_head] || i == 0) begin
+          if (q_we[q_head]) begin
+            if (q_wmask[q_head][i]) gmem[(q_addr[q_head] + i) % GMEM_WORDS] <= q_wdata[q_head][32*i +: 32];
             mem_resp_rdata[32*i +: 32] <= 32'd0;
+          end else begin
+            mem_resp_rdata[32*i +: 32] <= gmem[(q_addr[q_head] + i) % GMEM_WORDS];
           end
+        end else begin
+          mem_resp_rdata[32*i +: 32] <= 32'd0;
         end
-      end else begin
-        m_cnt <= m_cnt - 1;
       end
+      mem_resp_valid <= 1'b1;
+      q_head <= (q_head + 1) % QD;
+      pop = 1;
     end
+    if (mem_req_valid && mem_req_ready) begin
+      due = now + lat + ((jitter > 0) ? ($urandom % (jitter + 1)) : 0);
+      if (due <= last_due) due = last_due + 1;
+      last_due        <= due;
+      q_due[q_tail]   <= due;
+      q_we[q_tail]    <= mem_req_we;
+      q_wide[q_tail]  <= mem_req_wide;
+      q_addr[q_tail]  <= mem_req_addr;
+      q_wdata[q_tail] <= mem_req_wdata;
+      q_wmask[q_tail] <= mem_req_wmask;
+      q_tail <= (q_tail + 1) % QD;
+      push = 1;
+    end
+    q_cnt <= q_cnt + push - pop;
   end
 
   // ---------------------------------------------------------------- test flow

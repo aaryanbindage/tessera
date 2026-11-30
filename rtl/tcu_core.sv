@@ -138,7 +138,7 @@ module tcu_core #(
     .redsum    (valu_redsum)
   );
 
-  logic             lsu_busy, mxu_busy;
+  logic             lsu_can_accept, lsu_idle, mxu_busy;
   logic             s_we, v_we, scr_req, scr_we, scr_load;
   logic             lsu_go, lsu_we_c, lsu_wide_c, mxu_go, replay, is_halt, is_bar;
   logic             mask_we;
@@ -208,8 +208,8 @@ module tcu_core #(
       OP_SLD, OP_SST, OP_VLDG, OP_VSTG: begin
         lsu_we_c   = (op == OP_SST)  || (op == OP_VSTG);
         lsu_wide_c = (op == OP_VLDG) || (op == OP_VSTG);
-        if (lsu_busy) replay = 1'b1;
-        else          lsu_go = 1'b1;
+        if (!lsu_can_accept) replay = 1'b1;
+        else                 lsu_go = 1'b1;
       end
 
       OP_MMA: if (mxu_busy) replay = 1'b1; else mxu_go = 1'b1;
@@ -233,10 +233,20 @@ module tcu_core #(
     .rdata (scr_rdata)
   );
 
-  logic          lsu_done;
-  logic [VW-1:0] lsu_rdata;
+  // Each LSU transaction carries a tag naming the wave and register to write back.
+  localparam int TAGW = WW + 4 + 2 + LANES;
 
-  tcu_lsu #(.LANES(LANES)) u_lsu (
+  logic             lsu_done;
+  logic [VW-1:0]    lsu_rdata;
+  logic [TAGW-1:0]  lsu_tag;
+  logic [WW-1:0]    lsu_wave;
+  logic [3:0]       lsu_rd;
+  logic             lsu_isload, lsu_isvec;
+  logic [LANES-1:0] lsu_lmask;
+
+  assign {lsu_wave, lsu_rd, lsu_isload, lsu_isvec, lsu_lmask} = lsu_tag;
+
+  tcu_lsu #(.LANES(LANES), .DEPTH(NWAVES), .TAGW(TAGW)) u_lsu (
     .clk            (clk),
     .rst            (rst),
     .start          (f_valid && lsu_go),
@@ -245,8 +255,11 @@ module tcu_core #(
     .addr           (ea),
     .wdata          (lsu_wide_c ? vc : {{(VW-32){1'b0}}, sd}),
     .wmask          (cur_mask),
-    .busy           (lsu_busy),
+    .tag            ({f_wave, rd, !lsu_we_c, lsu_wide_c, cur_mask}),
+    .can_accept     (lsu_can_accept),
+    .idle           (lsu_idle),
     .done           (lsu_done),
+    .done_tag       (lsu_tag),
     .rdata          (lsu_rdata),
     .mem_req_valid  (mem_req_valid),
     .mem_req_ready  (mem_req_ready),
@@ -276,11 +289,9 @@ module tcu_core #(
     .d_hi  (mxu_d_hi)
   );
 
-  // Long-op bookkeeping: which wave and register receive the result.
-  logic [WW-1:0]    lsu_wave, mxu_wave;
-  logic [3:0]       lsu_rd, mxu_rd;
-  logic             lsu_isload, lsu_isvec;
-  logic [LANES-1:0] lsu_lmask;
+  // MMA bookkeeping: which wave and register pair receive the result.
+  logic [WW-1:0] mxu_wave;
+  logic [3:0]    mxu_rd;
 
   // ---------------------------------------------------------------- W: writeback
   logic             w_valid, w_s_we, w_v_we, w_scr_load, w_set_ready;
@@ -302,7 +313,7 @@ module tcu_core #(
   logic bar_release, all_idle;
 
   assign bar_release = (|at_bar) && (&(at_bar | ~active));
-  assign all_idle    = !(|active) && !f_valid && !w_valid && !lsu_busy && !mxu_busy;
+  assign all_idle    = !(|active) && !f_valid && !w_valid && lsu_idle && !mxu_busy;
   assign busy        = running;
 
   always_ff @(posedge clk) begin
@@ -364,13 +375,6 @@ module tcu_core #(
         w_lmask     <= cur_mask;
         w_set_ready <= !(lsu_go || mxu_go || is_halt);
 
-        if (lsu_go) begin
-          lsu_wave   <= f_wave;
-          lsu_rd     <= rd;
-          lsu_isload <= !lsu_we_c;
-          lsu_isvec  <= lsu_wide_c;
-          lsu_lmask  <= cur_mask;
-        end
         if (mxu_go) begin
           mxu_wave <= f_wave;
           mxu_rd   <= {rd[3:1], 1'b0};
