@@ -24,7 +24,7 @@ replicates. It is scaled down so it simulates and synthesizes on a laptop:
 | Matrix unit | INT8, 32 MAC/clk, 4×8×4 per op | 256 FP16 FMA/clk per quadrant |
 | Tile scratch | 4 KB, 8 banks | 256 KB per CU, 32 banks |
 | Instructions in flight per wave | 1 | up to 4 with a scoreboard |
-| Global memory port | 1 outstanding request | 64 outstanding misses per CU |
+| Global memory port | 1 outstanding request per wave, in-order responses | 64 outstanding misses per CU |
 | Texture, ray tracing, ROP | none | see section 5 |
 
 Everything outside that table (CPU cores, caches, fabric, memory controllers,
@@ -157,14 +157,18 @@ are 8× wider per quadrant.
 
 ### 4.5 Load/store unit (RTL)
 
-One outstanding request on a valid/ready channel. Wide requests move 8
-consecutive words with a per-lane write mask; narrow requests move one word.
-Every request gets a response, including stores, which keeps ordering trivial.
+Pipelined, with up to `NWAVES` transactions outstanding (one per wave, since a
+wave parks while its access is in flight). A request register feeds a
+valid/ready channel and accepts a new request every cycle. The memory returns
+responses in request order, including acknowledgements for stores, so a tag
+FIFO routes each response back to its wave, register and lane mask. Wide
+requests move 8 consecutive words with a per-lane write mask; narrow requests
+move one word.
 
-**Measured limitation:** memory-bound kernels are limited by this single
-outstanding request. The `vadd` test reaches only 0.31 instructions/cycle at 3
-cycles of memory latency, against 1.0 possible. The production LSU tracks 64
-misses per CU with a per-wave scoreboard.
+The first version allowed one outstanding request. Pipelining it raised the
+`vadd` kernel from 0.31 to 0.75 instructions per cycle at 3 cycles of memory
+latency, and from 0.07 to 0.24 at 20–35 cycles. The production LSU tracks 64
+misses per CU with out-of-order completion.
 
 ## 5. Graphics blocks (Spec)
 
@@ -267,15 +271,15 @@ command is issued, so PIM never sees stale data.
 | TVX golden model (`tools/tvx.py`) | done |
 | Directed tests: vector add, barrier reduction, INT8 matmul on MMA, masked ReLU, scratch rotation, barrier exchange | pass, at 3-cycle and 20–35-cycle memory latency |
 | Constrained-random differential tests | 500/500 pass (seed 2026), random memory latency and jitter |
-| Mutation check: 5 injected RTL bugs | all caught |
+| Mutation check: 8 injected RTL bugs | 6 caught; the 2 survivors remove logically unreachable checks |
 | Verilator lint (`-Wall`) | clean |
 | Yosys synthesis | see README for gate counts |
 | Formal checks, coverage collection, timing on a real cell library | not started |
 
 ## 14. Next RTL milestones
 
-1. Multiple outstanding memory requests with a per-wave scoreboard (fixes the
-   measured LSU bottleneck).
+1. More than one instruction in flight per wave, with a scoreboard, so a
+   single wave can overlap its own memory accesses.
 2. FP32 FMA lanes and FP16/BF16 matrix modes.
 3. Banked vector register file with operand collector, replacing the array
    model.
