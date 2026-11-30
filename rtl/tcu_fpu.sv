@@ -26,6 +26,7 @@ module tcu_fpu (
 );
   localparam logic [31:0] QNAN = 32'h7FC00000;
 
+  /* verilator lint_off UNUSEDSIGNAL */
   function automatic logic is_nan(input logic [31:0] x);
     return (x[30:23] == 8'hFF) && (x[22:0] != 23'd0);
   endfunction
@@ -37,6 +38,8 @@ module tcu_fpu (
   function automatic logic is_zero(input logic [31:0] x);
     return x[30:0] == 31'd0;
   endfunction
+
+  /* verilator lint_on UNUSEDSIGNAL */
 
   // Numeric a < b for non-NaN inputs, with -0 below +0.
   function automatic logic less(input logic [31:0] x, input logic [31:0] y);
@@ -59,6 +62,9 @@ module tcu_fpu (
     sc = c[31];
     sp = sa ^ sb;
     fma_y = 32'd0;
+    {ma, mb, mc, mp, pw, cw, cfull, mag, mant} = '0;
+    {rsign, guard, sticky, inc, lost} = '0;
+    {la, lb, lc, ep, k, s, elsb, msb, emsb, ulp, r, expf} = '0;
 
     if (is_nan(a) || is_nan(b) || is_nan(c)) begin
       fma_y = QNAN;
@@ -181,6 +187,8 @@ module tcu_fpu (
     int          p, r, expf;
 
     mag = a[31] ? -a : a;
+    {mant, guard, sticky, inc} = '0;
+    {p, r, expf} = '0;
     if (a == 32'd0) begin
       cvt_if_y = 32'd0;
     end else begin
@@ -215,6 +223,7 @@ module tcu_fpu (
 
     m = {a[30:23] != 8'd0, a[22:0]};
     e = int'(a[30:23]) - 127;
+    t = 32'd0;
     if (is_nan(a)) begin
       cvt_fi_y = 32'd0;
     end else if (e < 0) begin
