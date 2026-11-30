@@ -3,6 +3,10 @@
 //   kind 0 (int8):  C[4x4 int32] += A[4x8 int8] x B[8x4 int8]      wrapping
 //   kind 1 (fp16):  C[4x4 fp32]   = C + A[4x4 fp16] x B[4x4 fp16]
 //   kind 2 (bf16):  C[4x4 fp32]   = C + A[4x4 bf16] x B[4x4 bf16]
+//   kind 3 (e4m3):  C[4x4 fp32]   = C + A[4x8 fp8]  x B[8x4 fp8]     OCP FP8, no inf
+//   kind 4 (e5m2):  C[4x4 fp32]   = C + A[4x8 fp8]  x B[8x4 fp8]     OCP FP8, IEEE-style
+//   kind 5 (e2m1):  C[4x4 fp32]   = C + A[4x16 fp4] x B[16x4 fp4]    OCP FP4, all finite
+//   kinds 6, 7 are reserved and behave as int8
 //
 // FP modes are exact dot products with one rounding: every product and the
 // sum with C are computed exactly in a wide fixed-point (Kulisch) accumulator,
@@ -12,14 +16,14 @@
 // (smallest bf16 product) and it holds sums up to 2^525.
 //
 // Operand layout (8 lanes x 32 bits = 256 bits per vector register):
-//   A row r    = a[64*r +: 64]: int8 element k at bit 8*k, 16-bit element k at bit 16*k
+//   A row r    = a[64*r +: 64]: element k at bit w*k for w-bit elements
 //   B column c = b[64*c +: 64]: same packing
 //   C[r][c]    = word r*4+c of {c_hi, c_lo}
 module tcu_mxu (
   input  logic         clk,
   input  logic         rst,
   input  logic         start,
-  input  logic [1:0]   kind,
+  input  logic [2:0]   kind,
   input  logic [255:0] a,
   input  logic [255:0] b,
   input  logic [255:0] c_lo,   // C rows 0-1
@@ -29,14 +33,16 @@ module tcu_mxu (
   output logic [255:0] d_lo,
   output logic [255:0] d_hi
 );
-  localparam logic [1:0]  KIND_FP16 = 2'd1, KIND_BF16 = 2'd2;
+  localparam logic [2:0]  KIND_FP16 = 3'd1, KIND_BF16 = 3'd2,
+                          KIND_E4M3 = 3'd3, KIND_E5M2 = 3'd4, KIND_E2M1 = 3'd5;
   localparam logic [31:0] QNAN = 32'h7FC00000;
   localparam int          AW   = 532;   // accumulator width, signed
   localparam int          LSB  = 266;   // accumulator bit 0 has weight 2^-LSB
 
   logic [255:0] a_q, b_q;
   logic [511:0] acc;
-  logic [1:0]   row, kind_q;
+  logic [1:0]   row;
+  logic [2:0]   kind_q;
 
   function automatic logic [31:0] dot8(input logic [63:0] x, input logic [63:0] w);
     logic signed [31:0] s;
@@ -46,35 +52,53 @@ module tcu_mxu (
     return s;
   endfunction
 
-  // Decode a 16-bit float: {nan, inf, zero, significand[10:0], exponent of its LSB[9:0]}.
-  /* verilator lint_off UNUSEDSIGNAL */  // x[15] is the sign, handled by the caller
-  function automatic logic [23:0] half_unpack(input logic [15:0] x, input logic bf);
-    int          e;
-    logic [10:0] m;
-    int          lsb;  // fits in 10 bits
-  /* verilator lint_on UNUSEDSIGNAL */
-    if (bf) begin
-      e   = int'(x[14:7]);
-      m   = {3'd0, e != 0, x[6:0]};
-      lsb = ((e == 0) ? 1 : e) - 134;
-      return {(e == 255) && (x[6:0] != 7'd0), (e == 255) && (x[6:0] == 7'd0),
-              x[14:0] == 15'd0, m, 10'(lsb)};
-    end
-    e   = int'(x[14:10]);
-    m   = {e != 0, x[9:0]};
-    lsb = ((e == 0) ? 1 : e) - 25;
-    return {(e == 31) && (x[9:0] != 10'd0), (e == 31) && (x[9:0] == 10'd0),
-            x[14:0] == 15'd0, m, 10'(lsb)};
+  // Element width in bits for each FP kind.
+  function automatic int ebits(input logic [2:0] k);
+    case (k)
+      KIND_FP16, KIND_BF16: return 16;
+      KIND_E2M1:            return 4;
+      default:              return 8;   // E4M3, E5M2
+    endcase
   endfunction
 
-  // round_fp32(c + sum_k x[k] * w[k]) for four 16-bit elements.
-  function automatic logic [31:0] dot4h(input logic [63:0] x, input logic [63:0] w,
-                                        input logic [31:0] c, input logic bf);
+  // Decode one element (right-aligned in x, sign at bit ebits-1):
+  // {nan, inf, zero, significand[10:0], exponent of its LSB[9:0]}.
+  function automatic logic [23:0] elem_unpack(input logic [15:0] x, input logic [2:0] fk);
+    int          e, eb, fb, bias, emax;
+    logic [10:0] f;
+    logic        nan, inf;
+    case (fk)
+      KIND_FP16: begin eb = 5; fb = 10; end
+      KIND_BF16: begin eb = 8; fb = 7;  end
+      KIND_E4M3: begin eb = 4; fb = 3;  end
+      KIND_E5M2: begin eb = 5; fb = 2;  end
+      default:   begin eb = 2; fb = 1;  end   // E2M1
+    endcase
+    bias = (1 << (eb - 1)) - 1;
+    emax = (1 << eb) - 1;
+    e    = int'((x >> fb) & 16'((1 << eb) - 1));
+    f    = 11'(x & 16'((1 << fb) - 1));
+    nan  = 1'b0;
+    inf  = 1'b0;
+    if (fk == KIND_E4M3)
+      nan = (e == emax) && (f == 11'h7);          // no infinities
+    else if (fk != KIND_E2M1) begin             // E2M1 is all finite
+      nan = (e == emax) && (f != 11'd0);
+      inf = (e == emax) && (f == 11'd0);
+    end
+    return {nan, inf, e == 0 && f == 11'd0, f | 11'((e != 0) << fb),
+            10'(((e == 0) ? 1 : e) - bias - fb)};
+  endfunction
+
+  // round_fp32(c + sum_k x[k] * w[k]) over the 4, 8 or 16 elements of a
+  // 64-bit row and column.
+  function automatic logic [31:0] dotf(input logic [63:0] x, input logic [63:0] w,
+                                       input logic [31:0] c, input logic [2:0] fk);
     logic              any_nan, pos_inf, neg_inf, nx, ix, zx, nw, iw, zw, s;
     logic [10:0]       mx, mw;
     logic [21:0]       p;
     logic [23:0]       ux, uw;
-    int                lx, lw, ec, msb, ulp, r, expf;
+    int                lx, lw, ec, msb, ulp, r, expf, eb;
     logic signed [AW-1:0] sum, t;
     logic [AW-1:0]     mag;
     logic [24:0]       mant;
@@ -89,14 +113,16 @@ module tcu_mxu (
     t   = AW'({c[30:23] != 8'd0, c[22:0]}) << (ec - 150 + LSB);
     sum = (c[30:23] == 8'hFF) ? '0 : (c[31] ? -t : t);
 
-    for (int k = 0; k < 4; k++) begin
-      ux = half_unpack(x[16*k +: 16], bf);
-      uw = half_unpack(w[16*k +: 16], bf);
+    eb = ebits(fk);
+    for (int k = 0; k < 16; k++) begin
+      if (k * eb >= 64) break;
+      ux = elem_unpack(16'((x >> (k * eb)) & ((64'd1 << eb) - 64'd1)), fk);
+      uw = elem_unpack(16'((w >> (k * eb)) & ((64'd1 << eb) - 64'd1)), fk);
       {nx, ix, zx, mx} = ux[23:10];
       {nw, iw, zw, mw} = uw[23:10];
       lx = int'($signed(ux[9:0]));
       lw = int'($signed(uw[9:0]));
-      s = x[16*k + 15] ^ w[16*k + 15];
+      s = x[k*eb + eb - 1] ^ w[k*eb + eb - 1];
       if (nx || nw || (ix && zw) || (iw && zx)) any_nan = 1'b1;
       else if (ix || iw) begin
         if (s) neg_inf = 1'b1;
@@ -145,9 +171,9 @@ module tcu_mxu (
       busy   <= 1'b1;
     end else if (busy) begin
       for (int c = 0; c < 4; c++) begin
-        if (kind_q == KIND_FP16 || kind_q == KIND_BF16)
-          acc[32*(4*row + c) +: 32] <= dot4h(a_q[64*row +: 64], b_q[64*c +: 64],
-                                             acc[32*(4*row + c) +: 32], kind_q == KIND_BF16);
+        if (kind_q >= KIND_FP16 && kind_q <= KIND_E2M1)
+          acc[32*(4*row + c) +: 32] <= dotf(a_q[64*row +: 64], b_q[64*c +: 64],
+                                            acc[32*(4*row + c) +: 32], kind_q);
         else
           acc[32*(4*row + c) +: 32] <= acc[32*(4*row + c) +: 32] + dot8(a_q[64*row +: 64], b_q[64*c +: 64]);
       end

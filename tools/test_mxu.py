@@ -1,4 +1,4 @@
-"""Check tcu_mxu's FP16/BF16 modes against the exact reference in fp32.py.
+"""Check tcu_mxu's floating-point modes (FP16, BF16, FP8 E4M3/E5M2, FP4 E2M1) against the exact reference in fp32.py.
 
 Each vector is one 4x4x4 MMA (16 dot products). Operands are biased toward
 the hard cases: products that cancel exactly, leaving tiny terms; subnormals;
@@ -17,14 +17,17 @@ sys.path.insert(0, os.path.dirname(__file__))
 import fp32  # noqa: E402
 from run_tests import BUILD, ROOT, find_tool  # noqa: E402
 
-FMT = {fp32.FP16: (5, 10), fp32.BF16: (8, 7)}
+KINDS = [fp32.FP16, fp32.BF16, fp32.E4M3, fp32.E5M2, fp32.E2M1]
 
 
-def half(rng, kind):
-    eb, fb = FMT[kind]
+def elem(rng, kind):
+    eb, fb, _ = fp32.FORMATS[kind]
+    bits = 1 + eb + fb
+    if bits <= 8 or rng.random() < 0.2:
+        return rng.getrandbits(bits)                     # small formats: every code matters
     top = (1 << eb) - 1
+    s = rng.getrandbits(1) << (bits - 1)
     k = rng.random()
-    s = rng.getrandbits(1) << 15
     if k < 0.55:
         mid = top // 2
         e = rng.randint(max(1, mid - 6), min(top - 1, mid + 6))
@@ -51,39 +54,45 @@ def c_word(rng):
 
 
 def mma_vector(rng):
-    kind = rng.choice([fp32.FP16, fp32.BF16])
-    A = [[half(rng, kind) for _ in range(4)] for _ in range(4)]
-    B = [[half(rng, kind) for _ in range(4)] for _ in range(4)]      # B[col][k]
+    kind = rng.choice(KINDS)
+    bits = fp32.elem_bits(kind)
+    n, sign = 64 // bits, 1 << (bits - 1)
+    A = [[elem(rng, kind) for _ in range(n)] for _ in range(4)]
+    B = [[elem(rng, kind) for _ in range(n)] for _ in range(4)]      # B[col][k]
     C = [c_word(rng) for _ in range(16)]
     k = rng.random()
     if k < 0.15 and kind == fp32.BF16:
         # Tiny products: results land in the binary32 subnormal range or underflow.
         for M in (A, B):
             for row in M:
-                for i in range(4):
+                for i in range(n):
                     row[i] = (rng.getrandbits(1) << 15) | (rng.randint(1, 70) << 7) | rng.getrandbits(7)
         C = [rng.choice([0, 0x80000000, rng.getrandbits(1) << 31 | rng.getrandbits(23)])
              for _ in range(16)]
-    elif k < 0.25:
+    elif k < 0.3:
         # Total cancellation: products cancel in pairs and C is a signed zero.
         for r in range(4):
-            A[r][1], A[r][3] = A[r][0] ^ 0x8000, A[r][2] ^ 0x8000
+            for i in range(0, n, 2):
+                A[r][i + 1] = A[r][i] ^ sign
         for col in range(4):
-            B[col][1], B[col][3] = B[col][0], B[col][2]
+            for i in range(0, n, 2):
+                B[col][i + 1] = B[col][i]
         C = [rng.choice([0, 0x80000000]) for _ in range(16)]
     elif k < 0.6:
-        # Cancellation: A[r][1] = -A[r][0] and B[c][1] = B[c][0], so the first
-        # two products cancel exactly and the result depends on small terms.
+        # Partial cancellation: the first two products cancel exactly.
         for r in range(4):
-            A[r][1] = A[r][0] ^ 0x8000
+            A[r][1] = A[r][0] ^ sign
         for col in range(4):
             B[col][1] = B[col][0]
         if rng.random() < 0.5:
             C = [rng.getrandbits(1) << 31 | rng.getrandbits(23) for _ in range(16)]
-    pack = lambda xs: [xs[0] | xs[1] << 16, xs[2] | xs[3] << 16]  # noqa: E731
+
+    def pack(xs):
+        v = sum(x << (bits * i) for i, x in enumerate(xs))
+        return [v & 0xFFFFFFFF, v >> 32]
     a = sum((pack(A[r]) for r in range(4)), [])
     b = sum((pack(B[col]) for col in range(4)), [])
-    exp = [fp32.dot_acc(A[r], [B[col][k] for k in range(4)], C[4 * r + col], kind)
+    exp = [fp32.dot_acc(A[r], B[col], C[4 * r + col], kind)
            for r in range(4) for col in range(4)]
     return a + b + C + [kind], exp
 

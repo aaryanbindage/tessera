@@ -4,7 +4,7 @@ module tb_mxu;
   localparam int MAXN = 20000;
   logic [31:0]  vec [0:33*MAXN-1];
   logic         clk = 0, rst = 1, start = 0, busy, done;
-  logic [1:0]   kind;
+  logic [2:0]   kind;
   logic [255:0] a, b, c_lo, c_hi, d_lo, d_hi;
   int           n, fd;
   string        in_f, out_f;
@@ -25,7 +25,7 @@ module tb_mxu;
         c_lo[32*i +: 32] = vec[33*v + 16 + i];
         c_hi[32*i +: 32] = vec[33*v + 24 + i];
       end
-      kind  = vec[33*v + 32][1:0];
+      kind  = vec[33*v + 32][2:0];
       start = 1;
       @(negedge clk) start = 0;
       while (!done) @(negedge clk);

@@ -149,17 +149,27 @@ def cvt_fi(x):
 
 # ---------------------------------------------------------------------------- 16-bit inputs
 
-FP16, BF16 = 1, 2
-_HALF = {FP16: (5, 10), BF16: (8, 7)}   # exponent bits, fraction bits
+FP16, BF16, E4M3, E5M2, E2M1 = 1, 2, 3, 4, 5
+# exponent bits, fraction bits, special encodings ("ieee": max exponent is
+# inf/NaN; "e4m3": only S.1111.111 is NaN, no inf; None: all values finite)
+FORMATS = {FP16: (5, 10, "ieee"), BF16: (8, 7, "ieee"), E4M3: (4, 3, "e4m3"),
+           E5M2: (5, 2, "ieee"), E2M1: (2, 1, None)}
+
+
+def elem_bits(kind):
+    eb, fb, _ = FORMATS[kind]
+    return 1 + eb + fb
 
 
 def half_decode(x, kind):
-    """Classify a 16-bit float: ('nan'|'inf'|'num', sign, exact value)."""
-    eb, fb = _HALF[kind]
-    s, e, f = x >> 15 & 1, (x >> fb) & ((1 << eb) - 1), x & ((1 << fb) - 1)
+    """Classify a small float: ('nan'|'inf'|'num', sign, exact value)."""
+    eb, fb, special = FORMATS[kind]
+    s, e, f = x >> (eb + fb) & 1, (x >> fb) & ((1 << eb) - 1), x & ((1 << fb) - 1)
     bias = (1 << (eb - 1)) - 1
-    if e == (1 << eb) - 1:
+    if special == "ieee" and e == (1 << eb) - 1:
         return ("nan" if f else "inf"), s, None
+    if special == "e4m3" and e == (1 << eb) - 1 and f == (1 << fb) - 1:
+        return "nan", s, None
     mag = Fraction(f, 1 << fb) * Fraction(2) ** (1 - bias) if e == 0 else \
         Fraction((1 << fb) | f, 1 << fb) * Fraction(2) ** (e - bias)
     return "num", s, (-mag if s else mag)
@@ -168,7 +178,7 @@ def half_decode(x, kind):
 def dot_acc(xs, ws, c, kind):
     """round_fp32(c + sum x_k * w_k) with the products and sum exact.
 
-    xs and ws are 16-bit encodings, c is binary32. NaN anywhere, inf * 0, or
+    xs and ws are encodings in format `kind`, c is binary32. NaN anywhere, inf * 0, or
     infinities of both signs give the default NaN. An exact zero result is +0.
     """
     if is_nan(c):

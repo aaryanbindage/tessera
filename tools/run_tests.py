@@ -350,29 +350,38 @@ def t_matmul_mma(rng, c):
     return asm, mem, W, check
 
 
-def t_matmul_half(rng, c, kind):
-    # Per 8-lane group: C[4x4 fp32] = A[4x8] x B[8x4] in fp16 or bf16, as two
-    # chained MMAs over k (each a 4-term exact dot product, rounded once).
+def t_matmul_fp(rng, c, kind):
+    # Per 8-lane group: C[4x4 fp32] = A[4xK] x B[Kx4] in a small float format,
+    # as two chained MMAs over k (each an exact dot product, rounded once).
+    # K = 8 for 16-bit, 16 for 8-bit and 32 for 4-bit elements.
     L, W = c.L, c.W
     T = W * (L // 8)
     P = 8 * T
-    eb, fb = (5, 10) if kind == fp32.FP16 else (8, 7)
+    bits = fp32.elem_bits(kind)
+    n = 64 // bits
+    eb, fb, _ = fp32.FORMATS[kind]
     mid = (1 << (eb - 1)) - 1
 
-    def h():
-        return (rng.getrandbits(1) << 15) | (rng.randint(mid - 4, mid + 4) << fb) | rng.getrandbits(fb)
-    A = [[[h() for _ in range(8)] for _ in range(4)] for _ in range(T)]
-    B = [[[h() for _ in range(4)] for _ in range(8)] for _ in range(T)]
-    pack = lambda xs: [xs[0] | xs[1] << 16, xs[2] | xs[3] << 16]  # noqa: E731
+    def e():
+        if bits <= 8:
+            return rng.getrandbits(bits) & ~(((1 << eb) - 1) << fb) | (rng.randint(0, 2 * mid) << fb)
+        return (rng.getrandbits(1) << (bits - 1)) | (rng.randint(mid - 4, mid + 4) << fb) | rng.getrandbits(fb)
+    A = [[[e() for _ in range(2 * n)] for _ in range(4)] for _ in range(T)]
+    B = [[[e() for _ in range(4)] for _ in range(2 * n)] for _ in range(T)]
+
+    def pack(xs):
+        v = sum(x << (bits * i) for i, x in enumerate(xs))
+        return [v & M32, v >> 32]
     mem = [0] * (4 * P)
     for t in range(T):
         for kb in range(2):
             for r in range(4):
-                mem[kb * P + 8 * t + 2 * r: kb * P + 8 * t + 2 * r + 2] = pack(A[t][r][4 * kb:4 * kb + 4])
+                o = kb * P + 8 * t + 2 * r
+                mem[o:o + 2] = pack(A[t][r][n * kb:n * kb + n])
             for col in range(4):
-                bc = [B[t][4 * kb + k][col] for k in range(4)]
-                mem[(2 + kb) * P + 8 * t + 2 * col:(2 + kb) * P + 8 * t + 2 * col + 2] = pack(bc)
-    sfx = ".f16" if kind == fp32.FP16 else ".bf16"
+                o = (2 + kb) * P + 8 * t + 2 * col
+                mem[o:o + 2] = pack([B[t][n * kb + k][col] for k in range(n)])
+    sfx = {v: k[3:] for k, v in tvx.MMA_KINDS.items()}[kind]
     asm = f"""
         sget s1, 0
         li   s2, {L}
@@ -381,10 +390,10 @@ def t_matmul_half(rng, c, kind):
         vbcast v5, s0
         vldg v1, [s1+0]
         vldg v2, [s1+{2 * P}]
-        mma{sfx} v4, v1, v2      # k 0-3
+        mma{sfx} v4, v1, v2      # first half of k
         vldg v1, [s1+{P}]
         vldg v2, [s1+{3 * P}]
-        mma{sfx} v4, v1, v2      # k 4-7
+        mma{sfx} v4, v1, v2      # second half of k
         vstg v4, [s1+{4 * P}]
         vstg v5, [s1+{5 * P}]
         halt
@@ -397,8 +406,8 @@ def t_matmul_half(rng, c, kind):
                 for col in range(4):
                     acc = 0
                     for kb in range(2):
-                        acc = fp32.dot_acc(A[t][r][4 * kb:4 * kb + 4],
-                                           [B[t][4 * kb + k][col] for k in range(4)], acc, kind)
+                        acc = fp32.dot_acc(A[t][r][n * kb:n * kb + n],
+                                           [B[t][n * kb + k][col] for k in range(n)], acc, kind)
                     idx = (4 * P if r < 2 else 5 * P) + 8 * t + 4 * (r % 2) + col
                     if out[idx] != acc:
                         errs.append(f"problem {t} C[{r}][{col}]")
@@ -407,11 +416,19 @@ def t_matmul_half(rng, c, kind):
 
 
 def t_matmul_f16(rng, c):
-    return t_matmul_half(rng, c, fp32.FP16)
+    return t_matmul_fp(rng, c, fp32.FP16)
 
 
 def t_matmul_bf16(rng, c):
-    return t_matmul_half(rng, c, fp32.BF16)
+    return t_matmul_fp(rng, c, fp32.BF16)
+
+
+def t_matmul_fp8(rng, c):
+    return t_matmul_fp(rng, c, rng.choice([fp32.E4M3, fp32.E5M2]))
+
+
+def t_matmul_fp4(rng, c):
+    return t_matmul_fp(rng, c, fp32.E2M1)
 
 
 def t_relu_mask(rng, c):
@@ -564,6 +581,8 @@ DIRECTED = [
     ("matmul_mma", t_matmul_mma),
     ("matmul_f16", t_matmul_f16),
     ("matmul_bf16", t_matmul_bf16),
+    ("matmul_fp8", t_matmul_fp8),
+    ("matmul_fp4", t_matmul_fp4),
     ("relu_mask", t_relu_mask),
     ("scratch_rotation", t_scratch_rotation),
     ("fp_kernel", t_fp_kernel),
@@ -635,7 +654,7 @@ def random_program(rng, c, nwaves, body_len=110):
                                     f"vfcmplt v{r()}, v{r()}", f"vfcmpeq v{r()}, v{r()}",
                                     "maskall", "masknot"]))
         elif k < 0.72:
-            mn = rng.choice(["mma", "mma.f16", "mma.bf16"])
+            mn = rng.choice(["mma"] + list(tvx.MMA_KINDS))
             body.append(f"{mn} v{rng.choice(range(2, 13, 2))}, v{r()}, v{r()}")
         elif k < 0.77:
             body.append(f"vsts v{r()}, [s15+{rng.randint(0, 7 * L)}]")
