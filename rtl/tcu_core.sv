@@ -1,24 +1,30 @@
-// Tessera Compute Unit (TCU), RTL reference implementation.
+// Tessera Compute Unit quadrant.
 //
 // A multithreaded SIMD core: NWAVES waves share one LANES-wide datapath.
 // Pipeline is three stages, F (wave select + instruction fetch), E (decode,
-// register read, execute, scratch access) and W (writeback). Each wave has at
-// most one instruction in flight, so there are no intra-wave hazards and no
-// forwarding network: other waves fill the pipeline instead, the same latency
-// hiding approach GPUs use. With 3 or more ready waves the CU issues one
+// register read, execute) and W (writeback). Each wave has at most one
+// instruction in flight, so there are no intra-wave hazards and no forwarding
+// network: other waves fill the pipeline instead, the same latency hiding
+// approach GPUs use. With 3 or more ready waves the quadrant issues one
 // instruction per cycle.
 //
 // Long-latency ops (global memory, MMA) leave the pipeline and park the wave
-// until the unit completes. If the unit is busy, the instruction is replayed.
+// until the unit completes. If a unit or the shared scratch is busy, the
+// instruction is replayed.
 //
-// Constraints: LANES must be 8 (MMA operands are 256 bits); NWAVES must be a
-// power of two.
+// A compute unit (tcu_cu) holds NQUAD quadrants that share the tile scratch,
+// the memory port and barriers. Wave g of a launch runs on quadrant
+// g mod NQUAD, in slot g / NQUAD.
+//
+// Constraint: LANES must be a multiple of 8 (MMA works on 8-lane groups).
 module tcu_core #(
-  parameter int          LANES         = 8,
-  parameter int          NWAVES        = 4,
-  parameter int          IMEM_DEPTH    = 256,
-  parameter int          SCRATCH_WORDS = 1024,
-  parameter logic [31:0] CU_ID         = 32'd0
+  parameter int          LANES      = 8,
+  parameter int          NWAVES     = 4,
+  parameter int          NQUAD      = 1,
+  parameter int          QUAD_ID    = 0,
+  parameter int          IMEM_DEPTH = 256,
+  parameter logic [31:0] CU_ID      = 32'd0,
+  localparam int         NWW        = $clog2(NWAVES * NQUAD + 1)
 ) (
   input  logic                          clk,
   input  logic                          rst,
@@ -27,9 +33,21 @@ module tcu_core #(
   input  logic [$clog2(IMEM_DEPTH)-1:0] imem_waddr,
   input  logic [31:0]                   imem_wdata,
   input  logic                          start,
-  input  logic [$clog2(NWAVES):0]       num_waves,
+  input  logic [NWW-1:0]                num_waves,   // waves in the whole CU launch
   output logic                          busy,
   output logic                          done,
+  // compute-unit barrier
+  output logic                          bar_all,     // every active wave is at a barrier
+  output logic                          bar_any,     // some wave is at a barrier
+  input  logic                          bar_release,
+  // shared tile scratch (granted in the same cycle; read data the next cycle)
+  output logic                          scr_req,
+  output logic                          scr_we,
+  output logic [31:0]                   scr_addr,
+  output logic [LANES*32-1:0]           scr_wdata,
+  output logic [LANES-1:0]              scr_wmask,
+  input  logic                          scr_gnt,
+  input  logic [LANES*32-1:0]           scr_rdata,
   // global memory
   output logic                          mem_req_valid,
   input  logic                          mem_req_ready,
@@ -46,9 +64,10 @@ module tcu_core #(
 );
   `include "tcu_defs.svh"
 
-  localparam int IW = $clog2(IMEM_DEPTH);
-  localparam int WW = (NWAVES > 1) ? $clog2(NWAVES) : 1;
-  localparam int VW = LANES * 32;
+  localparam int IW     = $clog2(IMEM_DEPTH);
+  localparam int WW     = (NWAVES > 1) ? $clog2(NWAVES) : 1;
+  localparam int VW     = LANES * 32;
+  localparam int GROUPS = LANES / 8;
 
   // ---------------------------------------------------------------- state
   logic [31:0]       imem  [0:IMEM_DEPTH-1];
@@ -57,7 +76,7 @@ module tcu_core #(
   logic [31:0]       sreg  [0:NWAVES*16-1];
   logic [VW-1:0]     vreg  [0:NWAVES*16-1];
   logic [NWAVES-1:0] active, ready, at_bar;
-  logic [WW:0]       nw_q;
+  logic [NWW-1:0]    nw_q;
   logic              running;
 
   // ---------------------------------------------------------------- F: wave select
@@ -69,14 +88,16 @@ module tcu_core #(
 
   // Round-robin: the first candidate after the last picked wave wins.
   always_comb begin : wave_select
-    logic [WW-1:0] idx;
+    /* verilator lint_off UNUSEDSIGNAL */
+    int idx;
+    /* verilator lint_on UNUSEDSIGNAL */
     pick_valid = 1'b0;
     pick       = '0;
     for (int k = NWAVES; k >= 1; k--) begin
-      idx = rr_last + k[WW-1:0];
+      idx = (int'(rr_last) + k) % NWAVES;
       if (cand[idx]) begin
         pick_valid = 1'b1;
-        pick       = idx;
+        pick       = WW'(idx);
       end
     end
   end
@@ -139,7 +160,7 @@ module tcu_core #(
   );
 
   logic             lsu_can_accept, lsu_idle, mxu_busy;
-  logic             s_we, v_we, scr_req, scr_we, scr_load;
+  logic             s_we, v_we, scr_op, scr_we_c, scr_load;
   logic             lsu_go, lsu_we_c, lsu_wide_c, mxu_go, replay, is_halt, is_bar;
   logic             mask_we;
   logic [LANES-1:0] mask_new;
@@ -150,8 +171,8 @@ module tcu_core #(
     s_res      = 32'd0;
     s_we       = 1'b0;
     v_we       = 1'b0;
-    scr_req    = 1'b0;
-    scr_we     = 1'b0;
+    scr_op     = 1'b0;
+    scr_we_c   = 1'b0;
     scr_load   = 1'b0;
     lsu_go     = 1'b0;
     lsu_we_c   = 1'b0;
@@ -178,11 +199,12 @@ module tcu_core #(
       OP_SGET: begin
         s_we = 1'b1;
         case (f_ins[2:0])
-          SGET_WAVE_ID: s_res = 32'(f_wave);
+          SGET_WAVE_ID: s_res = 32'(int'(f_wave) * NQUAD + QUAD_ID);
           SGET_NWAVES:  s_res = 32'(nw_q);
           SGET_LANES:   s_res = LANES;
           SGET_CU_ID:   s_res = CU_ID;
           SGET_CYCLES:  s_res = perf_cycles;
+          SGET_QUAD_ID: s_res = QUAD_ID;
           default:      s_res = 32'd0;
         endcase
       end
@@ -195,15 +217,17 @@ module tcu_core #(
 
       OP_VADD, OP_VSUB, OP_VMUL, OP_VAND, OP_VOR, OP_VXOR, OP_VSHL, OP_VSHR,
       OP_VSRA, OP_VMIN, OP_VMAX, OP_VADDS, OP_VMULS, OP_VBCAST, OP_VLANE,
-      OP_VMAC, OP_VDP4:
+      OP_VMAC, OP_VDP4,
+      OP_VFADD, OP_VFSUB, OP_VFMUL, OP_VFMA, OP_VFMIN, OP_VFMAX, OP_VCVTIF, OP_VCVTFI:
         v_we = 1'b1;
 
-      OP_VCMPLT, OP_VCMPEQ: begin mask_we = 1'b1; mask_new = valu_cmp;  end
-      OP_MASKALL:           begin mask_we = 1'b1; mask_new = '1;        end
-      OP_MASKNOT:           begin mask_we = 1'b1; mask_new = ~cur_mask; end
+      OP_VCMPLT, OP_VCMPEQ, OP_VFCMPLT, OP_VFCMPEQ:
+                       begin mask_we = 1'b1; mask_new = valu_cmp;  end
+      OP_MASKALL:      begin mask_we = 1'b1; mask_new = '1;        end
+      OP_MASKNOT:      begin mask_we = 1'b1; mask_new = ~cur_mask; end
 
-      OP_VLDS: begin scr_req = 1'b1; scr_load = 1'b1; v_we = 1'b1; end
-      OP_VSTS: begin scr_req = 1'b1; scr_we = 1'b1; end
+      OP_VLDS: begin scr_op = 1'b1; scr_load = 1'b1; v_we = 1'b1; end
+      OP_VSTS: begin scr_op = 1'b1; scr_we_c = 1'b1; end
 
       OP_SLD, OP_SST, OP_VLDG, OP_VSTG: begin
         lsu_we_c   = (op == OP_SST)  || (op == OP_VSTG);
@@ -218,21 +242,19 @@ module tcu_core #(
       OP_BAR:  is_bar  = 1'b1;
       default: ;  // OP_NOP and unassigned opcodes
     endcase
+
+    // Another quadrant won the shared scratch this cycle: try again.
+    if (scr_op && !scr_gnt) replay = 1'b1;
   end
 
+  // ---------------------------------------------------------------- shared scratch port
+  assign scr_req   = f_valid && scr_op;
+  assign scr_we    = scr_we_c;
+  assign scr_addr  = ea;
+  assign scr_wdata = vc;
+  assign scr_wmask = cur_mask;
+
   // ---------------------------------------------------------------- execution units
-  logic [VW-1:0] scr_rdata;
-
-  tcu_scratch #(.LANES(LANES), .WORDS(SCRATCH_WORDS)) u_scratch (
-    .clk   (clk),
-    .req   (f_valid && scr_req),
-    .we    (scr_we),
-    .addr  (ea),
-    .wdata (vc),
-    .wmask (cur_mask),
-    .rdata (scr_rdata)
-  );
-
   // Each LSU transaction carries a tag naming the wave and register to write back.
   localparam int TAGW = WW + 4 + 2 + LANES;
 
@@ -272,22 +294,31 @@ module tcu_core #(
     .mem_resp_rdata (mem_resp_rdata)
   );
 
-  logic          mxu_done;
-  logic [VW-1:0] mxu_d_lo, mxu_d_hi;
+  // One matrix unit per 8-lane group; all groups run in lockstep.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [GROUPS-1:0] mxu_busy_g, mxu_done_g;  // groups run in lockstep; group 0 speaks for all
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [VW-1:0]     mxu_d_lo, mxu_d_hi;
+  logic              mxu_done;
 
-  tcu_mxu u_mxu (
-    .clk   (clk),
-    .rst   (rst),
-    .start (f_valid && mxu_go),
-    .a     (va),
-    .b     (vb),
-    .c_lo  (vc_lo),
-    .c_hi  (vc_hi),
-    .busy  (mxu_busy),
-    .done  (mxu_done),
-    .d_lo  (mxu_d_lo),
-    .d_hi  (mxu_d_hi)
-  );
+  for (genvar g = 0; g < GROUPS; g++) begin : g_mxu
+    tcu_mxu u_mxu (
+      .clk   (clk),
+      .rst   (rst),
+      .start (f_valid && mxu_go),
+      .a     (va[256*g +: 256]),
+      .b     (vb[256*g +: 256]),
+      .c_lo  (vc_lo[256*g +: 256]),
+      .c_hi  (vc_hi[256*g +: 256]),
+      .busy  (mxu_busy_g[g]),
+      .done  (mxu_done_g[g]),
+      .d_lo  (mxu_d_lo[256*g +: 256]),
+      .d_hi  (mxu_d_hi[256*g +: 256])
+    );
+  end
+
+  assign mxu_busy = mxu_busy_g[0];
+  assign mxu_done = mxu_done_g[0];
 
   // MMA bookkeeping: which wave and register pair receive the result.
   logic [WW-1:0] mxu_wave;
@@ -310,11 +341,12 @@ module tcu_core #(
   endfunction
 
   // ---------------------------------------------------------------- control
-  logic bar_release, all_idle;
+  logic all_idle;
 
-  assign bar_release = (|at_bar) && (&(at_bar | ~active));
-  assign all_idle    = !(|active) && !f_valid && !w_valid && lsu_idle && !mxu_busy;
-  assign busy        = running;
+  assign bar_all  = &(at_bar | ~active);
+  assign bar_any  = |at_bar;
+  assign all_idle = !(|active) && !f_valid && !w_valid && lsu_idle && !mxu_busy;
+  assign busy     = running;
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -341,8 +373,8 @@ module tcu_core #(
       for (int w = 0; w < NWAVES; w++) begin
         pc[w]     <= '0;
         vmask[w]  <= '1;
-        active[w] <= (w < num_waves);
-        ready[w]  <= (w < num_waves);
+        active[w] <= (w * NQUAD + QUAD_ID < int'(num_waves));
+        ready[w]  <= (w * NQUAD + QUAD_ID < int'(num_waves));
       end
     end else if (running) begin
       perf_cycles <= perf_cycles + 32'd1;
@@ -359,16 +391,16 @@ module tcu_core #(
       // E
       w_valid <= f_valid;
       if (f_valid) begin
-        if (!replay)            perf_instret     <= perf_instret + 32'd1;
-        if (!replay && !is_halt) pc[f_wave]      <= next_pc;
-        if (is_halt)            active[f_wave]   <= 1'b0;
-        if (is_bar)             at_bar[f_wave]   <= 1'b1;
-        if (mask_we)            vmask[f_wave]    <= mask_new;
+        if (!replay)             perf_instret   <= perf_instret + 32'd1;
+        if (!replay && !is_halt) pc[f_wave]     <= next_pc;
+        if (is_halt)             active[f_wave] <= 1'b0;
+        if (is_bar)              at_bar[f_wave] <= 1'b1;
+        if (mask_we)             vmask[f_wave]  <= mask_new;
 
         w_wave      <= f_wave;
         w_rd        <= rd;
-        w_s_we      <= s_we;
-        w_v_we      <= v_we;
+        w_s_we      <= s_we && !replay;
+        w_v_we      <= v_we && !replay;
         w_scr_load  <= scr_load;
         w_sres      <= s_res;
         w_vres      <= valu_y;

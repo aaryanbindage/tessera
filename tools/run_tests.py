@@ -4,8 +4,12 @@ Every test runs the RTL in Icarus Verilog and the TVX golden model on the same
 program and memory image, then requires the two final memory images to match.
 Directed tests additionally check results computed independently in Python.
 
-    python tools/run_tests.py                 # directed + 40 random programs
-    python tools/run_tests.py --random 200 --seed 7
+Two hardware configurations:
+    quad   one quadrant, 8 lanes, 4 waves                       (fast)
+    prod   production CU: 4 quadrants x 32 lanes x 12 waves      (slow)
+
+    python tools/run_tests.py                          # both configs
+    python tools/run_tests.py --config quad --random 500 --seed 2026
 """
 
 import argparse
@@ -17,14 +21,33 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
+import fp32  # noqa: E402
 import tvx  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
-GMEM_WORDS = 4096
 IMEM_DEPTH = 256
 M32 = 0xFFFFFFFF
-RTL = ["tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv", "tcu_core.sv"]
+RTL = ["tcu_fpu.sv", "tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv",
+       "tcu_core.sv", "tcu_cu.sv"]
+
+CONFIGS = {
+    "quad": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, random=40),
+    "prod": dict(LANES=32, NWAVES=12, NQUAD=4, SCRATCH_WORDS=65536, GMEM_WORDS=262144, random=6),
+}
+
+
+class Cfg:
+    def __init__(self, name, d):
+        self.name = name
+        self.L = d["LANES"]
+        self.nwaves = d["NWAVES"]
+        self.nquad = d["NQUAD"]
+        self.W = d["NWAVES"] * d["NQUAD"]
+        self.scratch = d["SCRATCH_WORDS"]
+        self.gmem = d["GMEM_WORDS"]
+        self.random = d["random"]
+        self.params = {k: v for k, v in d.items() if k != "random"}
 
 
 def find_tool(name):
@@ -37,20 +60,16 @@ def find_tool(name):
     sys.exit(f"cannot find {name}; install OSS CAD Suite or put it on PATH")
 
 
-def build():
+def build(cfg):
     os.makedirs(BUILD, exist_ok=True)
-    out = os.path.join(BUILD, "tb.vvp")
+    out = os.path.join(BUILD, f"tb_{cfg.name}.vvp")
     srcs = [os.path.join(ROOT, "rtl", f) for f in RTL] + [os.path.join(ROOT, "tb", "tb_tcu.sv")]
+    params = [f"-Ptb_tcu.{k}={v}" for k, v in cfg.params.items()]
     res = subprocess.run([find_tool("iverilog"), "-g2012", "-I", os.path.join(ROOT, "rtl"),
-                          "-o", out] + srcs, capture_output=True, text=True)
+                          "-o", out] + params + srcs, capture_output=True, text=True)
     if res.returncode:
         sys.exit("iverilog failed:\n" + res.stderr)
     return out
-
-
-def s8(x):
-    x &= 0xFF
-    return x - 256 if x > 127 else x
 
 
 def pack_bytes(vals):
@@ -60,242 +79,115 @@ def pack_bytes(vals):
     return word
 
 
-# ---------------------------------------------------------------------------- directed tests
+fp32_specials = [0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x3F800000,
+                 0xBF800000, 0x00000001, 0x7F7FFFFF]
 
-def t_vadd(rng):
-    a = [rng.getrandbits(32) for _ in range(256)]
-    b = [rng.getrandbits(32) for _ in range(256)]
-    mem = a + b
-    asm = """
+
+def rand_float(rng):
+    k = rng.random()
+    if k < 0.75:
+        return (rng.getrandbits(1) << 31) | (rng.randint(100, 150) << 23) | rng.getrandbits(23)
+    if k < 0.85:
+        return rng.choice(fp32_specials)
+    if k < 0.93:
+        return (rng.getrandbits(1) << 31) | rng.getrandbits(23)          # subnormal
+    return (rng.getrandbits(1) << 31) | (rng.randint(240, 254) << 23) | rng.getrandbits(23)
+
+
+# ---------------------------------------------------------------------------- directed tests
+# Each returns (asm, memory image, waves to launch, checker). Kernels read the
+# lane count from the config so they run unchanged on both configurations.
+
+def t_vadd(rng, c, waves=None):
+    L, W = c.L, waves or c.W
+    N = 8 * c.W * L
+    a = [rng.getrandbits(32) for _ in range(N)]
+    b = [rng.getrandbits(32) for _ in range(N)]
+    asm = f"""
         sget s1, 0          # wave id
-        li   s2, 8
-        smul s1, s1, s2     # first element = wave * 8
+        li   s2, {L}
+        smul s1, s1, s2     # first element = wave * lanes
         sget s3, 1
-        smul s3, s3, s2     # stride = waves * 8
-        li   s4, 256
+        smul s3, s3, s2     # stride = waves * lanes
+        li   s4, {N}
     loop:
         vldg v1, [s1+0]
-        vldg v2, [s1+256]
+        vldg v2, [s1+{N}]
         vadd v3, v1, v2
-        vstg v3, [s1+512]
+        vstg v3, [s1+{2 * N}]
         sadd s1, s1, s3
         blt  s1, s4, loop
         halt
     """
 
     def check(out):
-        return [f"C[{i}]" for i in range(256) if out[512 + i] != (a[i] + b[i]) & M32]
-    return asm, mem, 4, check
+        return [f"C[{i}]" for i in range(N) if out[2 * N + i] != (a[i] + b[i]) & M32]
+    return asm, a + b, W, check
 
 
-def t_dot_barrier(rng):
-    a = [rng.randint(-1000, 1000) & M32 for _ in range(256)]
-    b = [rng.randint(-1000, 1000) & M32 for _ in range(256)]
+def t_vadd_1wave(rng, c):
+    return t_vadd(rng, c, waves=1)
+
+
+def t_dot_barrier(rng, c):
+    L, W = c.L, c.W
+    N = 4 * W * L
+    a = [rng.randint(-1000, 1000) & M32 for _ in range(N)]
+    b = [rng.randint(-1000, 1000) & M32 for _ in range(N)]
     expect = sum(tvx._to_s32(x) * tvx._to_s32(y) for x, y in zip(a, b)) & M32
-    asm = """
+    asm = f"""
         sget s1, 0
-        li   s2, 8
+        li   s2, {L}
         smul s5, s1, s2     # this wave's scratch slot
         smul s1, s1, s2
         sget s3, 1
-        smul s7, s3, s2     # waves * 8, also the reduction bound
+        smul s7, s3, s2     # waves * lanes, also the reduction bound
         mov  s3, s7
-        li   s4, 256
+        li   s4, {N}
         vbcast v3, s0
     loop:
         vldg v1, [s1+0]
-        vldg v2, [s1+256]
+        vldg v2, [s1+{N}]
         vmac v3, v1, v2
         sadd s1, s1, s3
         blt  s1, s4, loop
         vsts v3, [s5+0]
-        bar                 # all partial sums are in scratch after this
+        bar                 # every partial sum is in scratch after this
         bne  s5, s0, done   # wave 0 reduces
         li   s6, 0
         vbcast v4, s0
     red:
         vlds v1, [s6+0]
         vadd v4, v4, v1
-        saddi s6, s6, 8
+        saddi s6, s6, {L}
         blt  s6, s7, red
         vredsum s8, v4
-        li   s9, 1024
+        li   s9, {2 * N}
         sst  s8, [s9+0]
     done:
         halt
     """
 
     def check(out):
-        return [] if out[1024] == expect else [f"dot {out[1024]:#x} != {expect:#x}"]
-    return asm, a + b, 4, check
+        return [] if out[2 * N] == expect else [f"dot {out[2 * N]:#x} != {expect:#x}"]
+    return asm, a + b, W, check
 
 
-def t_matmul_mma(rng):
-    # C[8x8] = A[8x16] x B[16x8], int8 inputs, int32 outputs. Wave w owns the
-    # 4x4 output block (w >> 1, w & 1) and runs two MMAs over k.
-    A = [[rng.randint(-128, 127) for _ in range(16)] for _ in range(8)]
-    B = [[rng.randint(-128, 127) for _ in range(8)] for _ in range(16)]
-    mem = [0] * 128
-    for rb in range(2):
-        for kb in range(2):
-            base = (rb * 2 + kb) * 8
-            for r in range(4):
-                row = [A[rb * 4 + r][kb * 8 + k] for k in range(8)]
-                mem[base + 2 * r] = pack_bytes(row[:4])
-                mem[base + 2 * r + 1] = pack_bytes(row[4:])
-    for cb in range(2):
-        for kb in range(2):
-            base = 64 + (cb * 2 + kb) * 8
-            for c in range(4):
-                col = [B[kb * 8 + k][cb * 4 + c] for k in range(8)]
-                mem[base + 2 * c] = pack_bytes(col[:4])
-                mem[base + 2 * c + 1] = pack_bytes(col[4:])
-    asm = """
-        sget s1, 0
-        li   s2, 1
-        sshr s3, s1, s2     # row block
-        sand s4, s1, s2     # column block
-        li   s5, 16
-        smul s3, s3, s5
-        smul s4, s4, s5
-        smul s6, s1, s5     # output offset
-        vbcast v4, s0
-        vbcast v5, s0
-        vldg v1, [s3+0]     # A tile, k 0-7
-        vldg v2, [s4+64]    # B tile, k 0-7
-        mma  v4, v1, v2
-        vldg v1, [s3+8]     # k 8-15
-        vldg v2, [s4+72]
-        mma  v4, v1, v2
-        vstg v4, [s6+128]
-        vstg v5, [s6+136]
-        halt
-    """
-
-    def check(out):
-        errs = []
-        for w in range(4):
-            rb, cb = w >> 1, w & 1
-            for r in range(4):
-                for c in range(4):
-                    i, j = rb * 4 + r, cb * 4 + c
-                    exp = sum(A[i][k] * B[k][j] for k in range(16)) & M32
-                    got = out[128 + w * 16 + r * 4 + c]
-                    if got != exp:
-                        errs.append(f"C[{i}][{j}] {got:#x} != {exp:#x}")
-        return errs
-    return asm, mem, 4, check
-
-
-def t_relu_mask(rng):
-    x = [rng.randint(-50, 50) & M32 for _ in range(128)]
-    asm = """
-        sget s12, 0
-        li   s2, 8
-        smul s1, s12, s2
-        sget s3, 1
-        smul s3, s3, s2
-        li   s4, 128
-        li   s13, 1
-        li   s11, 0
-    loop:
-        maskall
-        vldg v1, [s1+0]
-        vbcast v2, s0
-        vcmplt v1, v2       # mask = negative lanes
-        vbcast v3, s13
-        vredsum s10, v3     # count of negative lanes
-        sadd s11, s11, s10
-        vbcast v1, s0       # zero negative lanes only
-        maskall
-        vstg v1, [s1+512]
-        sadd s1, s1, s3
-        blt  s1, s4, loop
-        sst  s11, [s12+1024]
-        halt
-    """
-
-    def check(out):
-        errs = [f"y[{i}]" for i in range(128)
-                if out[512 + i] != (x[i] if tvx._to_s32(x[i]) > 0 else 0)]
-        total = sum(out[1024 + w] for w in range(4))
-        if total != sum(1 for v in x if tvx._to_s32(v) < 0):
-            errs.append("negative count")
-        return errs
-    return asm, x, 4, check
-
-
-def t_scratch_rotation(rng):
-    asm = """
-        sget s1, 0
-        li   s2, 64
-        smul s1, s1, s2     # per-wave scratch base
-        vlane v1
-        vadds v1, v1, s1    # v1 = base + lane
-        li   s3, 1000
-        vadds v2, v1, s3
-        vsts v1, [s1+3]     # unaligned: starts in bank 3
-        vsts v2, [s1+11]
-        vlds v3, [s1+5]     # straddles both stores
-        vlds v4, [s1+10]
-        vstg v3, [s1+2048]
-        vstg v4, [s1+2056]
-        vbcast v8, s0
-        vsts v8, [s1+32]
-        vsts v8, [s1+40]
-        vlane v5
-        li   s4, 4
-        vbcast v6, s4
-        vcmplt v5, v6       # lanes 0-3 only
-        vsts v2, [s1+35]
-        maskall
-        vlds v7, [s1+33]
-        vstg v7, [s1+2064]
-        halt
-    """
-
-    def check(out):
-        errs = []
-        for w in range(4):
-            base = 64 * w
-            sc = {}
-            for i in range(8):
-                sc[base + 3 + i] = base + i
-                sc[base + 11 + i] = base + i + 1000
-            exp3 = [sc[base + 5 + i] for i in range(8)]
-            exp4 = [sc[base + 10 + i] for i in range(8)]
-            exp7 = [0, 0, base + 1000, base + 1001, base + 1002, base + 1003, 0, 0]
-            for i in range(8):
-                if out[2048 + base + i] != exp3[i]:
-                    errs.append(f"w{w} v3[{i}]")
-                if out[2056 + base + i] != exp4[i]:
-                    errs.append(f"w{w} v4[{i}]")
-                if out[2064 + base + i] != exp7[i]:
-                    errs.append(f"w{w} v7[{i}]")
-        return errs
-    return asm, [], 4, check
-
-
-def t_single_wave(rng):
-    # Same kernel as vadd but one wave: exercises back-to-back issue from one
-    # wave and confirms the pipeline drains correctly.
-    asm, mem, _, check = t_vadd(rng)
-    return asm, mem, 1, check
-
-
-def t_barrier_exchange(rng):
-    # Wave w does 4*w extra global loads, publishes a vector to scratch slot w,
+def t_barrier_exchange(rng, c):
+    # Wave w does extra global loads, publishes a vector to scratch slot w,
     # waits at the barrier, then reads its neighbour's slot. Releasing the
     # barrier early makes fast waves read slots that are not written yet.
-    data = [rng.getrandbits(32) for _ in range(32)]
-    asm = """
+    L, W = c.L, c.W
+    data = [rng.getrandbits(32) for _ in range(W * L)]
+    asm = f"""
         sget s1, 0
         sget s2, 1
-        li   s3, 8
+        li   s3, {L}
         smul s4, s1, s3     # my slot / my data
         li   s5, 0
-        li   s6, 4
-        smul s6, s6, s1     # delay loads for this wave
+        li   s6, 7
+        sand s6, s1, s6
+        sadd s6, s6, s6     # 2 * (wave mod 8) delay loads
     delay:
         beq  s5, s6, ready
         vldg v9, [s4+0]
@@ -311,24 +203,213 @@ def t_barrier_exchange(rng):
     nowrap:
         smul s7, s7, s3
         vlds v2, [s7+0]
-        vstg v2, [s4+512]
+        vstg v2, [s4+{W * L}]
         halt
     """
 
     def check(out):
-        return [f"wave {w}" for w in range(4)
-                for i in range(8) if out[512 + 8 * w + i] != data[8 * ((w + 1) % 4) + i]]
-    return asm, data, 4, check
+        return [f"wave {w}" for w in range(W)
+                for i in range(L) if out[W * L + L * w + i] != data[L * ((w + 1) % W) + i]]
+    return asm, data, W, check
+
+
+def t_matmul_mma(rng, c):
+    # T independent problems C[4x4] = A[4x16] x B[16x4] (int8 in, int32 out),
+    # one per 8-lane group of every wave; two MMA steps over k.
+    L, W = c.L, c.W
+    T = W * (L // 8)
+    P = 8 * T
+    A = [[[rng.randint(-128, 127) for _ in range(16)] for _ in range(4)] for _ in range(T)]
+    B = [[[rng.randint(-128, 127) for _ in range(4)] for _ in range(16)] for _ in range(T)]
+    mem = [0] * (4 * P)
+    for t in range(T):
+        for kb in range(2):
+            for r in range(4):
+                row = A[t][r][8 * kb:8 * kb + 8]
+                mem[kb * P + 8 * t + 2 * r] = pack_bytes(row[:4])
+                mem[kb * P + 8 * t + 2 * r + 1] = pack_bytes(row[4:])
+            for col in range(4):
+                bc = [B[t][8 * kb + k][col] for k in range(8)]
+                mem[(2 + kb) * P + 8 * t + 2 * col] = pack_bytes(bc[:4])
+                mem[(2 + kb) * P + 8 * t + 2 * col + 1] = pack_bytes(bc[4:])
+    asm = f"""
+        sget s1, 0
+        li   s2, {L}
+        smul s1, s1, s2
+        vbcast v4, s0
+        vbcast v5, s0
+        vldg v1, [s1+0]          # A, k 0-7
+        vldg v2, [s1+{2 * P}]    # B, k 0-7
+        mma  v4, v1, v2
+        vldg v1, [s1+{P}]        # A, k 8-15
+        vldg v2, [s1+{3 * P}]    # B, k 8-15
+        mma  v4, v1, v2
+        vstg v4, [s1+{4 * P}]
+        vstg v5, [s1+{5 * P}]
+        halt
+    """
+
+    def check(out):
+        errs = []
+        for t in range(T):
+            for r in range(4):
+                for col in range(4):
+                    exp = sum(A[t][r][k] * B[t][k][col] for k in range(16)) & M32
+                    idx = (4 * P if r < 2 else 5 * P) + 8 * t + 4 * (r % 2) + col
+                    if out[idx] != exp:
+                        errs.append(f"problem {t} C[{r}][{col}]")
+        return errs
+    return asm, mem, W, check
+
+
+def t_relu_mask(rng, c):
+    L, W = c.L, c.W
+    N = 4 * W * L
+    x = [rng.randint(-50, 50) & M32 for _ in range(N)]
+    asm = f"""
+        sget s12, 0
+        li   s2, {L}
+        smul s1, s12, s2
+        sget s3, 1
+        smul s3, s3, s2
+        li   s4, {N}
+        li   s13, 1
+        li   s11, 0
+    loop:
+        maskall
+        vldg v1, [s1+0]
+        vbcast v2, s0
+        vcmplt v1, v2       # mask = negative lanes
+        vbcast v3, s13
+        vredsum s10, v3     # count of negative lanes
+        sadd s11, s11, s10
+        vbcast v1, s0       # zero negative lanes only
+        maskall
+        vstg v1, [s1+{N}]
+        sadd s1, s1, s3
+        blt  s1, s4, loop
+        sst  s11, [s12+{2 * N}]
+        halt
+    """
+
+    def check(out):
+        errs = [f"y[{i}]" for i in range(N)
+                if out[N + i] != (x[i] if tvx._to_s32(x[i]) > 0 else 0)]
+        if sum(out[2 * N + w] for w in range(W)) != sum(1 for v in x if tvx._to_s32(v) < 0):
+            errs.append("negative count")
+        return errs
+    return asm, x, W, check
+
+
+def t_scratch_rotation(rng, c):
+    L, W = c.L, c.W
+    S = 8 * L                # scratch and output window per wave
+    O = W * S
+    asm = f"""
+        sget s1, 0
+        li   s2, {S}
+        smul s1, s1, s2     # per-wave base
+        vlane v1
+        vadds v1, v1, s1    # v1 = base + lane
+        li   s3, 1000
+        vadds v2, v1, s3
+        vsts v1, [s1+3]     # unaligned: starts in bank 3
+        vsts v2, [s1+{3 + L}]
+        vlds v3, [s1+5]     # straddles both stores
+        vlds v4, [s1+{L + 2}]
+        vstg v3, [s1+{O}]
+        vstg v4, [s1+{O + L}]
+        vbcast v8, s0
+        vsts v8, [s1+{4 * L}]
+        vsts v8, [s1+{5 * L}]
+        vlane v5
+        li   s4, 4
+        vbcast v6, s4
+        vcmplt v5, v6       # lanes 0-3 only
+        vsts v2, [s1+{4 * L + 3}]
+        maskall
+        vlds v7, [s1+{4 * L + 1}]
+        vstg v7, [s1+{O + 2 * L}]
+        halt
+    """
+
+    def check(out):
+        errs = []
+        for w in range(W):
+            base = S * w
+            sc = {}
+            for i in range(L):
+                sc[base + 3 + i] = base + i
+                sc[base + 3 + L + i] = base + i + 1000
+            for i in range(2 * L):
+                sc[base + 4 * L + i] = 0
+            for i in range(4):
+                sc[base + 4 * L + 3 + i] = base + i + 1000
+            for i in range(L):
+                for k, addr in enumerate((base + 5 + i, base + L + 2 + i, base + 4 * L + 1 + i)):
+                    if out[O + base + k * L + i] != sc[addr]:
+                        errs.append(f"wave {w} vector {k} lane {i}")
+        return errs
+    return asm, [], W, check
+
+
+def t_fp_kernel(rng, c):
+    # y = a*x + y (FMA), int(x*x), and an FP-compare mask that zeroes x < 0.
+    L, W = c.L, c.W
+    N = 2 * W * L
+    x = [rand_float(rng) for _ in range(N)]
+    y = [rand_float(rng) for _ in range(N)]
+    a_bits = rand_float(rng)
+    asm = f"""
+        sget s1, 0
+        li   s2, {L}
+        smul s1, s1, s2
+        sget s3, 1
+        smul s3, s3, s2
+        li   s4, {N}
+        li   s5, {a_bits}
+        vbcast v6, s5
+        vbcast v7, s0
+    loop:
+        maskall
+        vldg v1, [s1+0]
+        vldg v2, [s1+{N}]
+        vfma v2, v6, v1     # y = a * x + y
+        vstg v2, [s1+{2 * N}]
+        vfmul v3, v1, v1
+        vcvtfi v3, v3
+        vstg v3, [s1+{3 * N}]
+        vfcmplt v1, v7      # mask = x < 0
+        vbcast v1, s0
+        maskall
+        vstg v1, [s1+{4 * N}]
+        sadd s1, s1, s3
+        blt  s1, s4, loop
+        halt
+    """
+
+    def check(out):
+        errs = []
+        for i in range(N):
+            if out[2 * N + i] != fp32.fma(a_bits, x[i], y[i]):
+                errs.append(f"fma[{i}]")
+            if out[3 * N + i] != fp32.cvt_fi(fp32.fmul(x[i], x[i])):
+                errs.append(f"sq[{i}]")
+            if out[4 * N + i] != (0 if fp32.fcmplt(x[i], 0) else x[i]):
+                errs.append(f"relu[{i}]")
+        return errs
+    return asm, x + y, W, check
 
 
 DIRECTED = [
     ("vadd", t_vadd),
-    ("vadd_1wave", t_single_wave),
+    ("vadd_1wave", t_vadd_1wave),
     ("dot_barrier", t_dot_barrier),
     ("barrier_exchange", t_barrier_exchange),
     ("matmul_mma", t_matmul_mma),
     ("relu_mask", t_relu_mask),
     ("scratch_rotation", t_scratch_rotation),
+    ("fp_kernel", t_fp_kernel),
 ]
 
 
@@ -337,20 +418,25 @@ DIRECTED = [
 SSS = ["sadd", "ssub", "smul", "sand", "sor", "sxor", "sshl", "sshr"]
 VVV = ["vadd", "vsub", "vmul", "vand", "vor", "vxor", "vshl", "vshr", "vsra",
        "vmin", "vmax", "vmac", "vdp4"]
+FVV = ["vfadd", "vfsub", "vfmul", "vfma", "vfmin", "vfmax"]
 
 
-def random_program(rng, body_len=110):
-    """A random straight-line kernel with forward branches.
+def random_program(rng, c, nwaves, body_len=110):
+    """A random kernel with forward branches and barriers.
 
     s14/s15 hold the per-wave base and are never written by the body. Each wave
-    owns input [base, base+256), scratch [base, base+64) and a global store
-    window at 1024+base, so waves never race.
+    owns input [base, base+32L), scratch [base, base+8L) and a global store
+    window, so waves never race.
     """
+    L = c.L
+    R = 32 * L                       # per-wave region
+    IN = nwaves * R                  # start of the store windows
+    OUT = 2 * nwaves * R             # start of the register dumps
     r = lambda lo=1, hi=13: rng.randint(lo, hi)  # noqa: E731
-    lines = ["sget s15, 0", "li s14, 256", "smul s15, s15, s14", "vbcast v14, s0"]
-    lines += [f"vsts v14, [s15+{8 * i}]" for i in range(8)]
-    lines += [f"vldg v{i}, [s15+{8 * i}]" for i in range(1, 14)]
-    lines += [f"sld s{i}, [s15+{128 + i}]" for i in range(1, 14)]
+    lines = ["sget s15, 0", f"li s14, {R}", "smul s15, s15, s14", "vbcast v14, s0"]
+    lines += [f"vsts v14, [s15+{L * i}]" for i in range(8)]
+    lines += [f"vldg v{i}, [s15+{L * i}]" for i in range(1, 14)]
+    lines += [f"sld s{i}, [s15+{16 * L + i}]" for i in range(1, 14)]
 
     body, pending = [], []
     for n in range(body_len):
@@ -358,90 +444,99 @@ def random_program(rng, body_len=110):
             body.append(f"{lbl[0]}:")
         pending = [p for p in pending if p[1] != n]
         k = rng.random()
-        if k < 0.20:
+        if k < 0.16:
             body.append(f"{rng.choice(SSS)} s{r()}, s{r(0)}, s{r(0)}")
-        elif k < 0.25:
+        elif k < 0.20:
             body.append(f"saddi s{r()}, s{r(0)}, {rng.randint(-(1 << 17), (1 << 17) - 1)}")
-        elif k < 0.27:
+        elif k < 0.22:
             body.append(f"slui s{r()}, {rng.randint(0, (1 << 18) - 1)}")
-        elif k < 0.29:
-            body.append(f"sget s{r()}, {rng.randint(0, 3)}")
-        elif k < 0.52:
+        elif k < 0.24:
+            body.append(f"sget s{r()}, {rng.choice([0, 1, 2, 3, 5])}")
+        elif k < 0.42:
             body.append(f"{rng.choice(VVV)} v{r()}, v{r()}, v{r()}")
-        elif k < 0.57:
+        elif k < 0.52:
+            body.append(f"{rng.choice(FVV)} v{r()}, v{r()}, v{r()}")
+        elif k < 0.54:
+            body.append(f"{rng.choice(['vcvtif', 'vcvtfi'])} v{r()}, v{r()}")
+        elif k < 0.58:
             body.append(f"{rng.choice(['vadds', 'vmuls'])} v{r()}, v{r()}, s{r(0)}")
-        elif k < 0.59:
-            body.append(f"vbcast v{r()}, s{r(0)}")
         elif k < 0.60:
+            body.append(f"vbcast v{r()}, s{r(0)}")
+        elif k < 0.61:
             body.append(f"vlane v{r()}")
         elif k < 0.63:
             body.append(f"vredsum s{r()}, v{r()}")
         elif k < 0.68:
             body.append(rng.choice([f"vcmplt v{r()}, v{r()}", f"vcmpeq v{r()}, v{r()}",
+                                    f"vfcmplt v{r()}, v{r()}", f"vfcmpeq v{r()}, v{r()}",
                                     "maskall", "masknot"]))
-        elif k < 0.73:
-            d = rng.choice(range(2, 13, 2))
-            body.append(f"mma v{d}, v{r()}, v{r()}")
-        elif k < 0.79:
-            body.append(f"vsts v{r()}, [s15+{rng.randint(0, 56)}]")
-        elif k < 0.85:
-            body.append(f"vlds v{r()}, [s15+{rng.randint(0, 56)}]")
-        elif k < 0.89:
-            body.append(f"vldg v{r()}, [s15+{rng.randint(0, 140)}]")
-        elif k < 0.91:
-            body.append(f"sld s{r()}, [s15+{rng.randint(0, 140)}]")
+        elif k < 0.72:
+            body.append(f"mma v{rng.choice(range(2, 13, 2))}, v{r()}, v{r()}")
+        elif k < 0.77:
+            body.append(f"vsts v{r()}, [s15+{rng.randint(0, 7 * L)}]")
+        elif k < 0.82:
+            body.append(f"vlds v{r()}, [s15+{rng.randint(0, 7 * L)}]")
+        elif k < 0.86:
+            body.append(f"vldg v{r()}, [s15+{rng.randint(0, 17 * L)}]")
+        elif k < 0.88:
+            body.append(f"sld s{r()}, [s15+{rng.randint(0, 17 * L)}]")
+        elif k < 0.92:
+            body.append(f"vstg v{r()}, [s15+{IN + rng.randint(0, 24 * L)}]")
+        elif k < 0.93:
+            body.append(f"sst s{r(0)}, [s15+{IN + rng.randint(0, 24 * L)}]")
         elif k < 0.94:
-            body.append(f"vstg v{r()}, [s15+{1024 + rng.randint(0, 200)}]")
-        elif k < 0.95:
-            body.append(f"sst s{r(0)}, [s15+{1024 + rng.randint(0, 200)}]")
-        elif k < 0.96:
             body.append("bar")
         else:
             lbl = f"L{n}"
-            br = rng.choice(["beq", "bne", "blt"])
-            body.append(f"{br} s{r(0)}, s{r(0)}, {lbl}")
+            body.append(f"{rng.choice(['beq', 'bne', 'blt'])} s{r(0)}, s{r(0)}, {lbl}")
             pending.append((lbl, n + rng.randint(1, 6)))
     body += [f"{p[0]}:" for p in pending]
 
     lines += body + ["maskall"]
-    lines += [f"vstg v{i}, [s15+{2048 + 8 * i}]" for i in range(1, 14)]
-    lines += [f"sst s{i}, [s15+{2048 + 128 + i}]" for i in range(1, 14)]
+    lines += [f"vstg v{i}, [s15+{OUT + L * i}]" for i in range(1, 14)]
+    lines += [f"sst s{i}, [s15+{OUT + 16 * L + i}]" for i in range(1, 14)]
     lines += ["halt"]
-    return "\n".join(lines)
+    return "\n".join(lines), IN
+
+
+def random_input(rng, n):
+    # Mostly random bits, plus some ordinary floats so FP ops see useful values.
+    return [rand_float(rng) if rng.random() < 0.3 else rng.getrandbits(32) for _ in range(n)]
 
 
 # ---------------------------------------------------------------------------- runner
 
-def run_one(vvp, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=None):
+def run_one(vvp, c, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=None):
     words = tvx.assemble(asm)
     if len(words) > IMEM_DEPTH:
         raise tvx.AsmError(f"program is {len(words)} words, imem holds {IMEM_DEPTH}")
-    mem = list(mem_init) + [0] * (GMEM_WORDS - len(mem_init))
-    d = os.path.join(BUILD, "tests", name)
+    mem = list(mem_init) + [0] * (c.gmem - len(mem_init))
+    d = os.path.join(BUILD, "tests", c.name, name)
     os.makedirs(d, exist_ok=True)
     prog_f, min_f, mout_f = (os.path.join(d, f) for f in ("prog.hex", "mem_in.hex", "mem_out.hex"))
     tvx.write_hex(prog_f, words, IMEM_DEPTH)
-    tvx.write_hex(min_f, mem, GMEM_WORDS)
+    tvx.write_hex(min_f, mem, c.gmem)
     with open(os.path.join(d, "prog.s"), "w") as f:
         f.write(asm)
 
     res = subprocess.run([find_tool("vvp"), "-n", vvp, f"+prog={prog_f}", f"+mem_in={min_f}",
                           f"+mem_out={mout_f}", f"+waves={nwaves}", f"+lat={lat}",
-                          f"+jitter={jitter}", f"+seed={rng.randint(1, 1 << 30)}"],
+                          f"+jitter={jitter}", f"+seed={rng.randint(1, 1 << 30)}",
+                          "+maxcycles=2000000"],
                          capture_output=True, text=True)
     log = res.stdout + res.stderr
     m = re.search(r"TCU_RESULT cycles=(\d+) instret=(\d+)", log)
     if "TCU_TIMEOUT" in log or not m:
-        return False, "timeout or no result", 0, 0
+        return False, "timeout or no result: " + log[-300:], 0, 0
     cycles, instret = int(m.group(1)), int(m.group(2))
 
     rtl = tvx.read_hex(mout_f)
-    model = tvx.TCUModel(words, mem, nwaves)
+    model = tvx.TCUModel(words, mem, nwaves, lanes=c.L, scratch_words=c.scratch, nquad=c.nquad)
     ref = model.run()
     errs = []
     if None in rtl:
         errs.append(f"X/Z in RTL memory at word {rtl.index(None)}")
-    diff = [i for i in range(GMEM_WORDS) if rtl[i] != ref[i]]
+    diff = [i for i in range(c.gmem) if rtl[i] != ref[i]]
     if diff:
         i = diff[0]
         errs.append(f"{len(diff)} words differ from model, first at {i}: "
@@ -455,40 +550,51 @@ def run_one(vvp, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=None):
     return not errs, "; ".join(errs), cycles, instret
 
 
+def run_config(c, n_random, rng):
+    vvp = build(c)
+    results = []
+    print(f"\n== {c.name}: {c.nquad} quadrant(s) x {c.L} lanes x {c.nwaves} waves "
+          f"({c.nquad * c.L} lanes, {c.W} waves per CU)")
+    print(f"{'test':<26}{'waves':>6}{'cycles':>9}{'instr':>9}{'IPC':>7}  result")
+    for name, fn in DIRECTED:
+        for lat, jit in ((3, 0), (20, 15)):
+            asm, mem, nw, check = fn(random.Random(rng.random()), c)
+            tag = name + ("" if jit == 0 else "_slowmem")
+            ok, msg, cyc, ins = run_one(vvp, c, tag, asm, mem, nw, rng, lat, jit, check)
+            results.append(ok)
+            ipc = f"{ins / cyc:.2f}" if cyc else "-"
+            print(f"{tag:<26}{nw:>6}{cyc:>9}{ins:>9}{ipc:>7}  {'PASS' if ok else 'FAIL ' + msg}",
+                  flush=True)
+
+    fails = 0
+    for i in range(n_random):
+        nw = rng.randint(1, c.W)
+        asm, in_words = random_program(rng, c, nw)
+        ok, msg, cyc, ins = run_one(vvp, c, f"random_{i}", asm, random_input(rng, in_words), nw,
+                                    rng, lat=rng.randint(1, 12), jitter=rng.randint(0, 10))
+        results.append(ok)
+        if not ok:
+            fails += 1
+            print(f"{'random_' + str(i):<26}{nw:>6}{cyc:>9}{ins:>9}{'':>7}  FAIL {msg}", flush=True)
+    if n_random:
+        print(f"{'random x' + str(n_random):<26}{'1-' + str(c.W):>6}{'':>9}{'':>9}{'':>7}  "
+              f"{n_random - fails}/{n_random} PASS")
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--random", type=int, default=40, help="number of random programs")
+    ap.add_argument("--config", choices=list(CONFIGS) + ["all"], default="all")
+    ap.add_argument("--random", type=int, default=None,
+                    help="random programs per config (default: quad 40, prod 6)")
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
 
-    vvp = build()
     rng = random.Random(args.seed)
     results = []
-
-    print(f"{'test':<22}{'waves':>6}{'cycles':>8}{'instr':>8}{'IPC':>7}  result")
-    for name, fn in DIRECTED:
-        for lat, jit in ((3, 0), (20, 15)):
-            asm, mem, nw, check = fn(random.Random(rng.random()))
-            tag = f"{name}" + ("" if jit == 0 else "_slowmem")
-            ok, msg, cyc, ins = run_one(vvp, tag, asm, mem, nw, rng, lat, jit, check)
-            results.append(ok)
-            ipc = f"{ins / cyc:.2f}" if cyc else "-"
-            print(f"{tag:<22}{nw:>6}{cyc:>8}{ins:>8}{ipc:>7}  {'PASS' if ok else 'FAIL ' + msg}")
-
-    rand_fail = 0
-    for i in range(args.random):
-        asm = random_program(rng)
-        mem = [rng.getrandbits(32) for _ in range(1024)]
-        nw = rng.choice([1, 2, 3, 4])
-        ok, msg, cyc, ins = run_one(vvp, f"random_{i}", asm, mem, nw, rng,
-                                    lat=rng.randint(1, 12), jitter=rng.randint(0, 10))
-        results.append(ok)
-        if not ok:
-            rand_fail += 1
-            print(f"{'random_' + str(i):<22}{nw:>6}{cyc:>8}{ins:>8}{'':>7}  FAIL {msg}")
-    if args.random:
-        print(f"{'random x' + str(args.random):<22}{'1-4':>6}{'':>8}{'':>8}{'':>7}  "
-              f"{args.random - rand_fail}/{args.random} PASS")
+    for name in (CONFIGS if args.config == "all" else [args.config]):
+        c = Cfg(name, CONFIGS[name])
+        results += run_config(c, c.random if args.random is None else args.random, rng)
 
     passed = sum(results)
     print(f"\n{passed}/{len(results)} tests passed")

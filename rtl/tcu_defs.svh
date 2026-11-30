@@ -23,6 +23,17 @@ localparam logic [5:0]
   OP_SGET    = 6'h10,
   OP_SLD     = 6'h11,
   OP_SST     = 6'h12,
+  // vector floating point (IEEE-754 binary32)
+  OP_VFADD   = 6'h14,
+  OP_VFSUB   = 6'h15,
+  OP_VFMUL   = 6'h16,
+  OP_VFMA    = 6'h17,
+  OP_VFMIN   = 6'h18,
+  OP_VFMAX   = 6'h19,
+  OP_VFCMPLT = 6'h1A,
+  OP_VFCMPEQ = 6'h1B,
+  OP_VCVTIF  = 6'h1C,
+  OP_VCVTFI  = 6'h1D,
   // vector ALU
   OP_VADD    = 6'h20,
   OP_VSUB    = 6'h21,
@@ -60,4 +71,5 @@ localparam logic [2:0]
   SGET_NWAVES   = 3'd1,
   SGET_LANES    = 3'd2,
   SGET_CU_ID    = 3'd3,
-  SGET_CYCLES   = 3'd4;
+  SGET_CYCLES   = 3'd4,
+  SGET_QUAD_ID  = 3'd5;

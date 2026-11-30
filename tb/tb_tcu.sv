@@ -8,12 +8,16 @@
 //   +seed=<n>        random seed for jitter
 //   +maxcycles=<n>   timeout (default 200000)
 `timescale 1ns/1ps
-module tb_tcu;
-  localparam int LANES      = 8;
-  localparam int NWAVES     = 4;
+module tb_tcu #(
+  parameter int LANES         = 8,
+  parameter int NWAVES        = 4,
+  parameter int NQUAD         = 1,
+  parameter int SCRATCH_WORDS = 1024,
+  parameter int GMEM_WORDS    = 4096
+);
   localparam int IMEM_DEPTH = 256;
-  localparam int GMEM_WORDS = 4096;
   localparam int VW         = LANES * 32;
+  localparam int NWW        = $clog2(NWAVES * NQUAD + 1);
 
   logic clk = 1'b0;
   logic rst = 1'b1;
@@ -23,7 +27,7 @@ module tb_tcu;
   logic [$clog2(IMEM_DEPTH)-1:0] imem_waddr = '0;
   logic [31:0]                   imem_wdata = '0;
   logic                          start = 1'b0;
-  logic [$clog2(NWAVES):0]       num_waves = '0;
+  logic [NWW-1:0]                num_waves = '0;
   logic                          busy, done;
   logic                          mem_req_valid, mem_req_ready, mem_req_we, mem_req_wide;
   logic [31:0]                   mem_req_addr;
@@ -33,7 +37,13 @@ module tb_tcu;
   logic [VW-1:0]                 mem_resp_rdata;
   logic [31:0]                   perf_cycles, perf_instret;
 
-  tcu_core #(.LANES(LANES), .NWAVES(NWAVES), .IMEM_DEPTH(IMEM_DEPTH)) dut (.*);
+  tcu_cu #(
+    .LANES         (LANES),
+    .NWAVES        (NWAVES),
+    .NQUAD         (NQUAD),
+    .IMEM_DEPTH    (IMEM_DEPTH),
+    .SCRATCH_WORDS (SCRATCH_WORDS)
+  ) dut (.*);
 
   // ---------------------------------------------------------------- memory model
   // Pipelined memory: accepts one request per cycle, completes each after

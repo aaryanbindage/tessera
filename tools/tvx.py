@@ -6,6 +6,8 @@ simulated global memory against what this model produces.
 
 import re
 
+import fp32
+
 MASK32 = 0xFFFFFFFF
 
 # name: (opcode, operand format)
@@ -18,6 +20,7 @@ MASK32 = 0xFFFFFFFF
 #   VS    vd, sa                      vbcast v1, s2
 #   SV    sd, va                      vredsum s1, v2
 #   V     vd                          vlane v1
+#   V2    vd, va                      vcvtif v1, v2
 #   VV    va, vb                      vcmplt v1, v2
 #   MS    sd, [sa+imm]                sld s1, [s2+4]
 #   MV    vd, [sa+imm]                vldg v1, [s2+8]
@@ -31,6 +34,9 @@ OPS = {
     "saddi": (0x0A, "SSI"), "slui": (0x0B, "SI"),
     "beq": (0x0C, "BR"), "bne": (0x0D, "BR"), "blt": (0x0E, "BR"), "jmp": (0x0F, "J"),
     "sget": (0x10, "SI"), "sld": (0x11, "MS"), "sst": (0x12, "MS"),
+    "vfadd": (0x14, "VVV"), "vfsub": (0x15, "VVV"), "vfmul": (0x16, "VVV"), "vfma": (0x17, "VVV"),
+    "vfmin": (0x18, "VVV"), "vfmax": (0x19, "VVV"), "vfcmplt": (0x1A, "VV"), "vfcmpeq": (0x1B, "VV"),
+    "vcvtif": (0x1C, "V2"), "vcvtfi": (0x1D, "V2"),
     "vadd": (0x20, "VVV"), "vsub": (0x21, "VVV"), "vmul": (0x22, "VVV"),
     "vand": (0x23, "VVV"), "vor": (0x24, "VVV"), "vxor": (0x25, "VVV"),
     "vshl": (0x26, "VVV"), "vshr": (0x27, "VVV"), "vmin": (0x28, "VVV"), "vmax": (0x29, "VVV"),
@@ -43,7 +49,7 @@ OPS = {
 }
 OPNAME = {code: name for name, (code, _) in OPS.items()}
 
-SGET_WAVE_ID, SGET_NWAVES, SGET_LANES, SGET_CU_ID, SGET_CYCLES = range(5)
+SGET_WAVE_ID, SGET_NWAVES, SGET_LANES, SGET_CU_ID, SGET_CYCLES, SGET_QUAD_ID = range(6)
 
 
 class AsmError(Exception):
@@ -154,7 +160,7 @@ def assemble(src, symbols=None):
         imm = 0
         imm_bits = 18
         expect = {"N": 0, "SSS": 3, "VVV": 3, "VVS": 3, "SSI": 3, "SI": 2, "VS": 2,
-                  "SV": 2, "V": 1, "VV": 2, "MS": 2, "MV": 2, "BR": 3, "J": 1}[fmt]
+                  "SV": 2, "V": 1, "V2": 2, "VV": 2, "MS": 2, "MV": 2, "BR": 3, "J": 1}[fmt]
         if len(ops) != expect:
             raise AsmError(f"line {line}: {mn} expects {expect} operands, got {len(ops)}")
         if fmt == "SSS":
@@ -175,6 +181,8 @@ def assemble(src, symbols=None):
             rd, ra = _reg(ops[0], "s", line), _reg(ops[1], "v", line)
         elif fmt == "V":
             rd = _reg(ops[0], "v", line)
+        elif fmt == "V2":
+            rd, ra = _reg(ops[0], "v", line), _reg(ops[1], "v", line)
         elif fmt == "VV":
             ra, rb = _reg(ops[0], "v", line), _reg(ops[1], "v", line)
         elif fmt in ("MS", "MV"):
@@ -226,7 +234,7 @@ class Wave:
 
 
 class TCUModel:
-    """Instruction-level model of one Tessera Compute Unit.
+    """Instruction-level model of one Tessera Compute Unit (all quadrants).
 
     Waves are interleaved round-robin, one instruction at a time. Programs that
     are free of cross-wave races (synchronised with `bar`) produce the same
@@ -234,8 +242,9 @@ class TCUModel:
     """
 
     def __init__(self, prog, gmem, nwaves, lanes=8, imem_depth=256,
-                 scratch_words=1024, cu_id=0):
-        assert lanes == 8, "MMA operand layout assumes 8 lanes"
+                 scratch_words=1024, cu_id=0, nquad=1):
+        assert lanes % 8 == 0, "MMA works on 8-lane groups"
+        self.nquad = nquad
         self.prog = list(prog) + [0] * (imem_depth - len(prog))
         self.gmem = list(gmem)
         self.lanes = lanes
@@ -306,7 +315,7 @@ class TCUModel:
         elif name == "sget":
             sel = ins & 7
             sw({SGET_WAVE_ID: w.id, SGET_NWAVES: self.nwaves, SGET_LANES: L,
-                SGET_CU_ID: self.cu_id}.get(sel, 0))
+                SGET_CU_ID: self.cu_id, SGET_QUAD_ID: w.id % self.nquad}.get(sel, 0))
         elif name in ("beq", "bne", "blt"):
             taken = {"beq": sa == sb, "bne": sa != sb, "blt": _to_s32(sa) < _to_s32(sb)}[name]
             if taken:
@@ -351,15 +360,28 @@ class TCUModel:
                     if w.mask[i]:
                         mem[(base + i) % len(mem)] = C[i]
         elif name == "mma":
+            # one independent 4x8 x 8x4 product per 8-lane group
             lo, hi = rd & ~1, rd | 1
-            acc = v[lo] + v[hi]
-            out = []
-            for r in range(4):
-                arow = A[2 * r] | (A[2 * r + 1] << 32)
-                for c in range(4):
-                    bcol = B[2 * c] | (B[2 * c + 1] << 32)
-                    out.append((acc[4 * r + c] + _dot(arow, bcol, 8)) & MASK32)
-            v[lo], v[hi] = out[:8], out[8:]
+            new_lo, new_hi = list(v[lo]), list(v[hi])
+            for g in range(0, L, 8):
+                acc = v[lo][g:g + 8] + v[hi][g:g + 8]
+                out = []
+                for r in range(4):
+                    arow = A[g + 2 * r] | (A[g + 2 * r + 1] << 32)
+                    for c in range(4):
+                        bcol = B[g + 2 * c] | (B[g + 2 * c + 1] << 32)
+                        out.append((acc[4 * r + c] + _dot(arow, bcol, 8)) & MASK32)
+                new_lo[g:g + 8], new_hi[g:g + 8] = out[:8], out[8:]
+            v[lo], v[hi] = new_lo, new_hi
+        elif name in ("vfadd", "vfsub", "vfmul", "vfmin", "vfmax"):
+            f = {"vfadd": fp32.fadd, "vfsub": fp32.fsub, "vfmul": fp32.fmul,
+                 "vfmin": fp32.fmin, "vfmax": fp32.fmax}[name]
+            vw([f(A[i], B[i]) for i in range(L)])
+        elif name == "vfma": vw([fp32.fma(A[i], B[i], C[i]) for i in range(L)])
+        elif name == "vfcmplt": w.mask = [fp32.fcmplt(A[i], B[i]) for i in range(L)]
+        elif name == "vfcmpeq": w.mask = [fp32.fcmpeq(A[i], B[i]) for i in range(L)]
+        elif name == "vcvtif": vw([fp32.cvt_if(A[i]) for i in range(L)])
+        elif name == "vcvtfi": vw([fp32.cvt_fi(A[i]) for i in range(L)])
         elif name == "bar":
             w.at_bar = True
         # nop and unassigned opcodes do nothing

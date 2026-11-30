@@ -15,7 +15,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import fp32  # noqa: E402
-from run_tests import BUILD, ROOT, find_tool  # noqa: E402
+from run_tests import BUILD, ROOT, find_tool  # noqa: E402,F401
 
 SPECIAL = [0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x7F800001,
            0x00000001, 0x80000001, 0x007FFFFF, 0x00800000, 0x7F7FFFFF, 0xFF7FFFFF,
