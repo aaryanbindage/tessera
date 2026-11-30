@@ -30,7 +30,7 @@ BUILD = os.path.join(ROOT, "build")
 IMEM_DEPTH = 256
 M32 = 0xFFFFFFFF
 RTL = ["tcu_fpu.sv", "tcu_fma.sv", "tcu_fmau.sv", "tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv",
-       "tcu_core.sv", "tcu_memarb.sv", "tcu_cu.sv"]
+       "tcu_rrarb.sv", "tcu_core.sv", "tcu_memarb.sv", "tcu_cu.sv"]
 
 CONFIGS = {
     "quad": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, random=40),

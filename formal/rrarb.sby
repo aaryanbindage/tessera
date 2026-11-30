@@ -1,0 +1,26 @@
+# Formal proof of the round-robin arbiter: one-hot grants, starvation freedom.
+#   sby -f formal/rrarb.sby
+[tasks]
+prove_n4 prove n4
+prove_n5 prove n5
+prove_n3 prove n3
+cover_n4 cover n4
+
+[options]
+prove: mode prove
+prove: depth 6
+cover: mode cover
+cover: depth 12
+
+[engines]
+smtbmc boolector
+
+[script]
+plugin -i slang
+n4: read_slang -D FORMAL -G N=4 --top tcu_rrarb tcu_rrarb.sv
+n5: read_slang -D FORMAL -G N=5 --top tcu_rrarb tcu_rrarb.sv
+n3: read_slang -D FORMAL -G N=3 --top tcu_rrarb tcu_rrarb.sv
+prep -top tcu_rrarb
+
+[files]
+../rtl/tcu_rrarb.sv

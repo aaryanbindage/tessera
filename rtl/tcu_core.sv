@@ -88,25 +88,22 @@ module tcu_core #(
   // ---------------------------------------------------------------- F: wave select
   logic [NWAVES-1:0] cand;
   logic              pick_valid;
-  logic [WW-1:0]     pick, rr_last;
+  logic [WW-1:0]     pick;
 
   assign cand = active & ready & ~at_bar;
 
-  // Round-robin: the first candidate after the last picked wave wins.
-  always_comb begin : wave_select
-    /* verilator lint_off UNUSEDSIGNAL */
-    int idx;
-    /* verilator lint_on UNUSEDSIGNAL */
-    pick_valid = 1'b0;
-    pick       = '0;
-    for (int k = NWAVES; k >= 1; k--) begin
-      idx = (int'(rr_last) + k) % NWAVES;
-      if (cand[idx]) begin
-        pick_valid = 1'b1;
-        pick       = WW'(idx);
-      end
-    end
-  end
+  // Round-robin wave selection; proven starvation-free (formal/rrarb.sby).
+  /* verilator lint_off PINCONNECTEMPTY */
+  tcu_rrarb #(.N(NWAVES)) u_wave_sel (
+    .clk    (clk),
+    .rst    (rst || (start && !running)),
+    .req    (cand),
+    .accept (running),
+    .valid  (pick_valid),
+    .sel    (pick),
+    .gnt    ()
+  );
+  /* verilator lint_on PINCONNECTEMPTY */
 
   logic          f_valid;
   logic [WW-1:0] f_wave;
@@ -412,7 +409,6 @@ module tcu_core #(
       at_bar       <= '0;
       f_valid      <= 1'b0;
       w_valid      <= 1'b0;
-      rr_last      <= '0;
       nw_q         <= '0;
       perf_cycles  <= 32'd0;
       perf_instret <= 32'd0;
@@ -422,7 +418,6 @@ module tcu_core #(
       done         <= 1'b0;
       nw_q         <= num_waves;
       at_bar       <= '0;
-      rr_last      <= '0;
       perf_cycles  <= 32'd0;
       perf_instret <= 32'd0;
       for (int w = 0; w < NWAVES; w++) begin
@@ -443,7 +438,6 @@ module tcu_core #(
         f_wave       <= pick;
         f_pc         <= pc[pick];
         ready[pick]  <= 1'b0;
-        rr_last      <= pick;
       end
 
       // E

@@ -101,40 +101,27 @@ module tcu_cu #(
     );
   end
 
-  // Round-robin pick among NQUAD requesters, starting after `last`.
-  function automatic logic [QW:0] rr_pick(input logic [NQUAD-1:0] req, input logic [QW-1:0] last);
-    logic [QW:0] r;
-    /* verilator lint_off UNUSEDSIGNAL */
-    int          idx;
-    /* verilator lint_on UNUSEDSIGNAL */
-    r = '0;
-    for (int k = NQUAD; k >= 1; k--) begin
-      idx = (int'(last) + k) % NQUAD;
-      if (req[idx]) r = {1'b1, QW'(idx)};
-    end
-    return r;
-  endfunction
-
   // ---------------------------------------------------------------- barrier
   assign bar_release = (&q_bar_all) && (|q_bar_any);
 
   // ---------------------------------------------------------------- scratch arbiter
-  logic [QW-1:0] scr_last;
-  logic [QW:0]   scr_pick;
+  // One quadrant per cycle, round-robin; losers replay. Proven starvation-free.
+  logic          scr_valid;
   logic [QW-1:0] scr_sel;
 
-  assign scr_pick  = rr_pick(q_scr_req, scr_last);
-  assign scr_sel   = scr_pick[QW-1:0];
-  assign q_scr_gnt = scr_pick[QW] ? (NQUAD'(1) << scr_sel) : '0;
-
-  always_ff @(posedge clk) begin
-    if (rst)              scr_last <= '0;
-    else if (scr_pick[QW]) scr_last <= scr_sel;
-  end
+  tcu_rrarb #(.N(NQUAD)) u_scr_arb (
+    .clk    (clk),
+    .rst    (rst),
+    .req    (q_scr_req),
+    .accept (1'b1),
+    .valid  (scr_valid),
+    .sel    (scr_sel),
+    .gnt    (q_scr_gnt)
+  );
 
   tcu_scratch #(.LANES(LANES), .WORDS(SCRATCH_WORDS)) u_scratch (
     .clk   (clk),
-    .req   (scr_pick[QW]),
+    .req   (scr_valid),
     .we    (q_scr_we[scr_sel]),
     .addr  (q_scr_addr[scr_sel]),
     .wdata (q_scr_wdata[scr_sel]),
