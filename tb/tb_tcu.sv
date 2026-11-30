@@ -14,6 +14,7 @@ module tb_tcu #(
   parameter int NWAVES        = 4,
   parameter int NQUAD         = 1,
   parameter int SCRATCH_WORDS = 1024,
+  parameter int L1_SETS       = 64,
   parameter int GMEM_WORDS    = 4096
 );
   localparam int IMEM_DEPTH = 256;
@@ -36,14 +37,15 @@ module tb_tcu #(
   logic [LANES-1:0]              mem_req_wmask;
   logic                          mem_resp_valid;
   logic [VW-1:0]                 mem_resp_rdata;
-  logic [31:0]                   perf_cycles, perf_instret;
+  logic [31:0]                   perf_cycles, perf_instret, perf_l1_hits;
 
   tcu_cu #(
     .LANES         (LANES),
     .NWAVES        (NWAVES),
     .NQUAD         (NQUAD),
     .IMEM_DEPTH    (IMEM_DEPTH),
-    .SCRATCH_WORDS (SCRATCH_WORDS)
+    .SCRATCH_WORDS (SCRATCH_WORDS),
+    .L1_SETS       (L1_SETS)
   ) dut (.*);
 
   // ---------------------------------------------------------------- memory model
@@ -157,7 +159,7 @@ module tb_tcu #(
 
     if (!done) $display("TCU_TIMEOUT after %0d cycles", cyc);
     $writememh(mout_f, gmem);
-    $display("TCU_RESULT cycles=%0d instret=%0d", perf_cycles, perf_instret);
+    $display("TCU_RESULT cycles=%0d instret=%0d l1_hits=%0d", perf_cycles, perf_instret, perf_l1_hits);
     $finish;
   end
 endmodule

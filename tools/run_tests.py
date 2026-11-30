@@ -5,8 +5,8 @@ program and memory image, then requires the two final memory images to match.
 Directed tests additionally check results computed independently in Python.
 
 Two hardware configurations:
-    quad   one quadrant, 8 lanes, 4 waves                       (fast)
-    cu4    4 quadrants x 8 lanes x 3 waves: arbitration, odd wave counts
+    quad   one quadrant, 8 lanes, 4 waves, no L1               (fast)
+    cu4    4 quadrants x 8 lanes x 3 waves, 16-line L1: arbitration, odd wave counts
     prod   production CU: 4 quadrants x 32 lanes x 12 waves      (slow)
 
     python tools/run_tests.py                          # both configs
@@ -30,12 +30,15 @@ BUILD = os.path.join(ROOT, "build")
 IMEM_DEPTH = 256
 M32 = 0xFFFFFFFF
 RTL = ["tcu_fpu.sv", "tcu_fma.sv", "tcu_fmau.sv", "tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv",
-       "tcu_rrarb.sv", "tcu_core.sv", "tcu_memarb.sv", "tcu_cu.sv"]
+       "tcu_rrarb.sv", "tcu_core.sv", "tcu_memarb.sv", "tcu_l1.sv", "tcu_cu.sv"]
 
 CONFIGS = {
-    "quad": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, random=40),
-    "cu4": dict(LANES=8, NWAVES=3, NQUAD=4, SCRATCH_WORDS=4096, GMEM_WORDS=16384, random=30),
-    "prod": dict(LANES=32, NWAVES=12, NQUAD=4, SCRATCH_WORDS=65536, GMEM_WORDS=262144, random=6),
+    "quad": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, L1_SETS=0,
+                 random=40),
+    "cu4": dict(LANES=8, NWAVES=3, NQUAD=4, SCRATCH_WORDS=4096, GMEM_WORDS=16384, L1_SETS=16,
+                random=30),
+    "prod": dict(LANES=32, NWAVES=12, NQUAD=4, SCRATCH_WORDS=65536, GMEM_WORDS=262144,
+                 L1_SETS=64, random=6),
 }
 
 
@@ -215,6 +218,94 @@ def t_global_handoff(rng, c):
     def check(out):
         return [f"lane {i}" for i in range(L) if out[5 * L + i] != data[i]]
     return asm, data + [0] * (2 * L), W, check
+
+
+def t_inplace_update(rng, c):
+    # Each wave repeatedly does x[i] = x[i] * 3 + i over its own slice, in
+    # place, with a re-read before every update: read-after-write reuse for
+    # the L1, including reads of lines that are being written.
+    L, W = c.L, c.W
+    S = 4 * L                      # words per wave
+    ITER = 4
+    x = [rng.getrandbits(32) for _ in range(W * S)]
+    asm = f"""
+        sget s1, 0
+        li   s2, {S}
+        smul s1, s1, s2            # slice base
+        li   s3, 3
+        li   s9, {ITER}
+        li   s8, 0
+    outer:
+        li   s4, 0
+    inner:
+        sadd s5, s1, s4
+        vldg v1, [s5+0]
+        vmuls v1, v1, s3
+        vlane v2
+        vadd v1, v1, v2
+        vstg v1, [s5+0]
+        vldg v3, [s5+0]            # read back what was just written
+        vsub v3, v3, v1
+        vstg v3, [s5+{W * S}]      # must be zero
+        saddi s4, s4, {L}
+        blt  s4, s2, inner
+        saddi s8, s8, 1
+        blt  s8, s9, outer
+        halt
+    """
+
+    def check(out):
+        errs = []
+        for w in range(W):
+            for j in range(S):
+                v = x[w * S + j]
+                for _ in range(ITER):
+                    v = (v * 3 + j % L) & M32
+                if out[w * S + j] != v:
+                    errs.append(f"x[{w * S + j}]")
+                if out[W * S + w * S + j] != 0:
+                    errs.append(f"readback[{w * S + j}]")
+        return errs
+    return asm, x, W, check
+
+
+def t_store_race(rng, c):
+    # load A (an L1 miss), store new data to A while that load is in flight,
+    # then load A again: the second load must see the store. A fill from the
+    # first load would hold pre-store data and must not land in the L1.
+    L, W = c.L, c.W
+    S = 2 * L
+    old = [rng.getrandbits(32) for _ in range(W * S)]
+    asm = f"""
+        sget s1, 0
+        li   s2, {S}
+        smul s1, s1, s2
+        vlane v2
+        vadds v2, v2, s1           # new data: base + lane
+        li   s4, 0
+    loop:
+        sadd s5, s1, s4
+        vldg v1, [s5+0]            # miss, in flight...
+        vstg v2, [s5+0]            # ...while this store is accepted
+        vldg v3, [s5+0]            # must return v2
+        vstg v3, [s5+{W * S}]
+        vstg v1, [s5+{2 * W * S}]  # and the first load returns the old data
+        saddi s4, s4, {L}
+        blt  s4, s2, loop
+        halt
+    """
+
+    def check(out):
+        errs = []
+        for w in range(W):
+            for j in range(S):
+                new = (w * S + j % L) & M32
+                if out[W * S + w * S + j] != new:
+                    errs.append(f"reload[{w * S + j}]")
+                if out[2 * W * S + w * S + j] != old[w * S + j]:
+                    errs.append(f"first load[{w * S + j}]")
+        return errs
+    return asm, old, W, check
 
 
 def t_dot_barrier(rng, c):
@@ -577,6 +668,8 @@ DIRECTED = [
     ("dot_barrier", t_dot_barrier),
     ("global_exchange", t_global_exchange),
     ("global_handoff", t_global_handoff),
+    ("inplace_update", t_inplace_update),
+    ("store_race", t_store_race),
     ("barrier_exchange", t_barrier_exchange),
     ("matmul_mma", t_matmul_mma),
     ("matmul_f16", t_matmul_f16),
@@ -591,7 +684,7 @@ DIRECTED = [
 
 # Slow-memory variants of these tests refuse most memory requests, to open
 # reordering windows between quadrants (percent of cycles not ready).
-HEAVY_STALL = {"global_exchange": 90, "global_handoff": 90}
+HEAVY_STALL = {"global_exchange": 90, "global_handoff": 90, "store_race": 60}
 # The ordering race these open is timing-dependent; repeat with new seeds.
 REPEAT_SLOW = {"global_handoff": 16}
 
@@ -661,9 +754,12 @@ def random_program(rng, c, nwaves, body_len=110):
         elif k < 0.82:
             body.append(f"vlds v{r()}, [s15+{rng.randint(0, 7 * L)}]")
         elif k < 0.86:
-            body.append(f"vldg v{r()}, [s15+{rng.randint(0, 17 * L)}]")
+            # loads come from the input region or (read-after-write) the store window
+            src = rng.randint(0, 17 * L) if rng.random() < 0.6 else IN + rng.randint(0, 24 * L)
+            body.append(f"vldg v{r()}, [s15+{src}]")
         elif k < 0.88:
-            body.append(f"sld s{r()}, [s15+{rng.randint(0, 17 * L)}]")
+            src = rng.randint(0, 17 * L) if rng.random() < 0.6 else IN + rng.randint(0, 24 * L)
+            body.append(f"sld s{r()}, [s15+{src}]")
         elif k < 0.92:
             body.append(f"vstg v{r()}, [s15+{IN + rng.randint(0, 24 * L)}]")
         elif k < 0.93:
@@ -709,10 +805,10 @@ def run_one(vvp, c, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=Non
                           "+maxcycles=2000000"],
                          capture_output=True, text=True)
     log = res.stdout + res.stderr
-    m = re.search(r"TCU_RESULT cycles=(\d+) instret=(\d+)", log)
+    m = re.search(r"TCU_RESULT cycles=(\d+) instret=(\d+) l1_hits=(\d+)", log)
     if "TCU_TIMEOUT" in log or not m:
-        return False, "timeout or no result: " + log[-300:], 0, 0
-    cycles, instret = int(m.group(1)), int(m.group(2))
+        return False, "timeout or no result: " + log[-300:], 0, 0, 0
+    cycles, instret, hits = int(m.group(1)), int(m.group(2)), int(m.group(3))
 
     rtl = tvx.read_hex(mout_f)
     model = tvx.TCUModel(words, mem, nwaves, lanes=c.L, scratch_words=c.scratch, nquad=c.nquad)
@@ -731,7 +827,7 @@ def run_one(vvp, c, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=Non
         bad = check(rtl)
         if bad:
             errs.append(f"{len(bad)} wrong results, e.g. {bad[:3]}")
-    return not errs, "; ".join(errs), cycles, instret
+    return not errs, "; ".join(errs), cycles, instret, hits
 
 
 def run_config(c, n_random, rng):
@@ -739,28 +835,28 @@ def run_config(c, n_random, rng):
     results = []
     print(f"\n== {c.name}: {c.nquad} quadrant(s) x {c.L} lanes x {c.nwaves} waves "
           f"({c.nquad * c.L} lanes, {c.W} waves per CU)")
-    print(f"{'test':<26}{'waves':>6}{'cycles':>9}{'instr':>9}{'IPC':>7}  result")
+    print(f"{'test':<26}{'waves':>6}{'cycles':>9}{'instr':>9}{'IPC':>7}{'L1 hits':>9}  result")
     for name, fn in DIRECTED:
         for lat, jit, stall in ((3, 0, 0), (20, 15, HEAVY_STALL.get(name, 40))):
             asm, mem, nw, check = fn(random.Random(rng.random()), c)
             tag = name + ("" if jit == 0 else "_slowmem")
-            ok, msg, cyc, ins = run_one(vvp, c, tag, asm, mem, nw, rng, lat, jit, check, stall)
+            ok, msg, cyc, ins, hits = run_one(vvp, c, tag, asm, mem, nw, rng, lat, jit, check, stall)
             for _ in range(REPEAT_SLOW.get(name, 1) - 1 if jit else 0):
                 if not ok:
                     break
                 asm, mem, nw, check = fn(random.Random(rng.random()), c)
-                ok, msg, _, _ = run_one(vvp, c, tag, asm, mem, nw, rng, rng.randint(1, 30),
+                ok, msg, _, _, _ = run_one(vvp, c, tag, asm, mem, nw, rng, rng.randint(1, 30),
                                         rng.randint(0, 20), check, stall)
             results.append(ok)
             ipc = f"{ins / cyc:.2f}" if cyc else "-"
-            print(f"{tag:<26}{nw:>6}{cyc:>9}{ins:>9}{ipc:>7}  {'PASS' if ok else 'FAIL ' + msg}",
+            print(f"{tag:<26}{nw:>6}{cyc:>9}{ins:>9}{ipc:>7}{hits:>9}  {'PASS' if ok else 'FAIL ' + msg}",
                   flush=True)
 
     fails = 0
     for i in range(n_random):
         nw = rng.randint(1, c.W)
         asm, in_words = random_program(rng, c, nw)
-        ok, msg, cyc, ins = run_one(vvp, c, f"random_{i}", asm, random_input(rng, in_words), nw,
+        ok, msg, cyc, ins, _ = run_one(vvp, c, f"random_{i}", asm, random_input(rng, in_words), nw,
                                     rng, lat=rng.randint(1, 12), jitter=rng.randint(0, 10),
                                     stall=rng.choice([0, 0, 20, 50]))
         results.append(ok)

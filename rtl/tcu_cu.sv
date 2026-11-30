@@ -14,6 +14,7 @@ module tcu_cu #(
   parameter int          NQUAD         = 1,
   parameter int          IMEM_DEPTH    = 256,
   parameter int          SCRATCH_WORDS = 1024,
+  parameter int          L1_SETS       = 64,    // L1 lines of LANES words; 0 = no L1
   parameter logic [31:0] CU_ID         = 32'd0,
   localparam int         NWW           = $clog2(NWAVES * NQUAD + 1)
 ) (
@@ -39,7 +40,8 @@ module tcu_cu #(
   input  logic [LANES*32-1:0]           mem_resp_rdata,
   // performance counters
   output logic [31:0]                   perf_cycles,
-  output logic [31:0]                   perf_instret
+  output logic [31:0]                   perf_instret,
+  output logic [31:0]                   perf_l1_hits
 );
   localparam int VW = LANES * 32;
   localparam int QW = (NQUAD > 1) ? $clog2(NQUAD) : 1;
@@ -58,6 +60,8 @@ module tcu_cu #(
   logic [31:0]       q_instret   [0:NQUAD-1];
   logic              bar_release;
   logic [VW-1:0]     scr_rdata;
+  logic [VW-1:0]     a_resp_rdata;   // memory responses after the L1
+  logic              l1_idle;
 
   for (genvar q = 0; q < NQUAD; q++) begin : g_quad
     tcu_core #(
@@ -95,7 +99,7 @@ module tcu_cu #(
       .mem_req_wdata  (q_req_wdata[q]),
       .mem_req_wmask  (q_req_wmask[q]),
       .mem_resp_valid (q_resp_valid[q]),
-      .mem_resp_rdata (mem_resp_rdata),
+      .mem_resp_rdata (a_resp_rdata),
       .perf_cycles    (q_cycles[q]),
       .perf_instret   (q_instret[q])
     );
@@ -133,7 +137,8 @@ module tcu_cu #(
   // Formally verified in isolation (formal/memarb.sby): responses reach the
   // quadrant that issued the request, and a waiting quadrant is served after
   // at most NQUAD-1 others.
-  logic [QW-1:0] mem_sel;
+  logic [QW-1:0]    mem_sel;
+  logic             a_valid, a_ready, a_resp_valid;
 
   tcu_memarb #(.NQUAD(NQUAD), .DEPTH(NQUAD * NWAVES)) u_memarb (
     .clk            (clk),
@@ -142,16 +147,50 @@ module tcu_cu #(
     .q_req_ready    (q_req_ready),
     .q_resp_valid   (q_resp_valid),
     .sel            (mem_sel),
-    .mem_req_valid  (mem_req_valid),
-    .mem_req_ready  (mem_req_ready),
-    .mem_resp_valid (mem_resp_valid)
+    .mem_req_valid  (a_valid),
+    .mem_req_ready  (a_ready),
+    .mem_resp_valid (a_resp_valid)
   );
 
-  assign mem_req_we    = q_req_we[mem_sel];
-  assign mem_req_wide  = q_req_wide[mem_sel];
-  assign mem_req_addr  = q_req_addr[mem_sel];
-  assign mem_req_wdata = q_req_wdata[mem_sel];
-  assign mem_req_wmask = q_req_wmask[mem_sel];
+  // ---------------------------------------------------------------- L1 data cache
+  if (L1_SETS > 0) begin : g_l1
+    tcu_l1 #(.LANES(LANES), .SETS(L1_SETS), .DEPTH(NQUAD * NWAVES)) u_l1 (
+      .clk           (clk),
+      .rst           (rst),
+      .up_valid      (a_valid),
+      .up_ready      (a_ready),
+      .up_we         (q_req_we[mem_sel]),
+      .up_wide       (q_req_wide[mem_sel]),
+      .up_addr       (q_req_addr[mem_sel]),
+      .up_wdata      (q_req_wdata[mem_sel]),
+      .up_wmask      (q_req_wmask[mem_sel]),
+      .up_resp_valid (a_resp_valid),
+      .up_resp_rdata (a_resp_rdata),
+      .dn_valid      (mem_req_valid),
+      .dn_ready      (mem_req_ready),
+      .dn_we         (mem_req_we),
+      .dn_wide       (mem_req_wide),
+      .dn_addr       (mem_req_addr),
+      .dn_wdata      (mem_req_wdata),
+      .dn_wmask      (mem_req_wmask),
+      .dn_resp_valid (mem_resp_valid),
+      .dn_resp_rdata (mem_resp_rdata),
+      .hits          (perf_l1_hits),
+      .idle          (l1_idle)
+    );
+  end else begin : g_no_l1
+    assign mem_req_valid = a_valid;
+    assign a_ready       = mem_req_ready;
+    assign mem_req_we    = q_req_we[mem_sel];
+    assign mem_req_wide  = q_req_wide[mem_sel];
+    assign mem_req_addr  = q_req_addr[mem_sel];
+    assign mem_req_wdata = q_req_wdata[mem_sel];
+    assign mem_req_wmask = q_req_wmask[mem_sel];
+    assign a_resp_valid  = mem_resp_valid;
+    assign a_resp_rdata  = mem_resp_rdata;
+    assign perf_l1_hits  = 32'd0;
+    assign l1_idle       = 1'b1;
+  end
 
   // ---------------------------------------------------------------- status
   always_comb begin
@@ -160,6 +199,8 @@ module tcu_cu #(
   end
 
   assign perf_cycles = q_cycles[0];
-  assign busy        = |q_busy;
-  assign done        = &q_done;
+  // Writes are acknowledged early by the L1, so the CU is done only once
+  // they have all reached memory.
+  assign busy        = |q_busy || !l1_idle;
+  assign done        = &q_done && l1_idle;
 endmodule
