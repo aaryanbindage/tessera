@@ -1,0 +1,61 @@
+// Lane-parallel vector ALU. Purely combinational; one result per lane per cycle.
+// Also produces the per-lane compare vector and a masked lane reduction.
+module tcu_valu #(
+  parameter int LANES = 8
+) (
+  input  logic [5:0]          op,
+  input  logic [LANES*32-1:0] a,          // va
+  input  logic [LANES*32-1:0] b,          // vb
+  input  logic [LANES*32-1:0] c,          // old vd (accumulator for VMAC / VDP4)
+  input  logic [31:0]         s,          // scalar operand, broadcast to all lanes
+  input  logic [LANES-1:0]    lane_mask,  // active lanes, used by VREDSUM
+  output logic [LANES*32-1:0] y,
+  output logic [LANES-1:0]    cmp,
+  output logic [31:0]         redsum
+);
+  `include "tcu_defs.svh"
+
+  // Signed int8 x4 dot product, the INT8 "dp4" primitive.
+  function automatic logic [31:0] dot4(input logic [31:0] x, input logic [31:0] w);
+    logic signed [31:0] acc;
+    acc = 32'sd0;
+    for (int k = 0; k < 4; k++)
+      acc = acc + $signed(x[8*k +: 8]) * $signed(w[8*k +: 8]);
+    return acc;
+  endfunction
+
+  always_comb begin : lanes
+    logic [31:0] ai, bi, ci, yi;
+    y      = '0;
+    cmp    = '0;
+    redsum = 32'd0;
+    for (int i = 0; i < LANES; i++) begin
+      ai = a[32*i +: 32];
+      bi = b[32*i +: 32];
+      ci = c[32*i +: 32];
+      case (op)
+        OP_VADD:   yi = ai + bi;
+        OP_VSUB:   yi = ai - bi;
+        OP_VMUL:   yi = ai * bi;
+        OP_VAND:   yi = ai & bi;
+        OP_VOR:    yi = ai | bi;
+        OP_VXOR:   yi = ai ^ bi;
+        OP_VSHL:   yi = ai << bi[4:0];
+        OP_VSHR:   yi = ai >> bi[4:0];
+        OP_VSRA:   yi = $signed(ai) >>> bi[4:0];
+        OP_VMIN:   yi = ($signed(ai) < $signed(bi)) ? ai : bi;
+        OP_VMAX:   yi = ($signed(ai) > $signed(bi)) ? ai : bi;
+        OP_VADDS:  yi = ai + s;
+        OP_VMULS:  yi = ai * s;
+        OP_VBCAST: yi = s;
+        OP_VLANE:  yi = i;
+        OP_VMAC:   yi = ci + ai * bi;
+        OP_VDP4:   yi = ci + dot4(ai, bi);
+        default:   yi = 32'd0;
+      endcase
+      y[32*i +: 32] = yi;
+      cmp[i] = (op == OP_VCMPEQ) ? (ai == bi) : ($signed(ai) < $signed(bi));
+      if (lane_mask[i]) redsum = redsum + ai;
+    end
+  end
+endmodule
