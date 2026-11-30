@@ -145,3 +145,50 @@ def cvt_fi(x):
     if t < -(1 << 31):
         return INT_MIN
     return t & 0xFFFFFFFF
+
+
+# ---------------------------------------------------------------------------- 16-bit inputs
+
+FP16, BF16 = 1, 2
+_HALF = {FP16: (5, 10), BF16: (8, 7)}   # exponent bits, fraction bits
+
+
+def half_decode(x, kind):
+    """Classify a 16-bit float: ('nan'|'inf'|'num', sign, exact value)."""
+    eb, fb = _HALF[kind]
+    s, e, f = x >> 15 & 1, (x >> fb) & ((1 << eb) - 1), x & ((1 << fb) - 1)
+    bias = (1 << (eb - 1)) - 1
+    if e == (1 << eb) - 1:
+        return ("nan" if f else "inf"), s, None
+    mag = Fraction(f, 1 << fb) * Fraction(2) ** (1 - bias) if e == 0 else \
+        Fraction((1 << fb) | f, 1 << fb) * Fraction(2) ** (e - bias)
+    return "num", s, (-mag if s else mag)
+
+
+def dot_acc(xs, ws, c, kind):
+    """round_fp32(c + sum x_k * w_k) with the products and sum exact.
+
+    xs and ws are 16-bit encodings, c is binary32. NaN anywhere, inf * 0, or
+    infinities of both signs give the default NaN. An exact zero result is +0.
+    """
+    if is_nan(c):
+        return QNAN
+    infs = set()
+    if is_inf(c):
+        infs.add(c >> 31)
+    total = Fraction(0) if is_inf(c) else to_frac(c)
+    for x, w in zip(xs, ws):
+        (kx, sx, vx), (kw, sw, vw) = half_decode(x, kind), half_decode(w, kind)
+        if "nan" in (kx, kw):
+            return QNAN
+        if kx == "inf" or kw == "inf":
+            if (kx == "num" and vx == 0) or (kw == "num" and vw == 0):
+                return QNAN
+            infs.add(sx ^ sw)
+        else:
+            total += vx * vw
+    if len(infs) == 2:
+        return QNAN
+    if infs:
+        return (infs.pop() << 31) | 0x7F800000
+    return round_frac(total, 0)

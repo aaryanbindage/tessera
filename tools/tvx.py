@@ -45,9 +45,10 @@ OPS = {
     "vcmplt": (0x31, "VV"), "vcmpeq": (0x32, "VV"), "maskall": (0x33, "N"), "masknot": (0x34, "N"),
     "vsra": (0x35, "VVV"),
     "vlds": (0x38, "MV"), "vsts": (0x39, "MV"), "vldg": (0x3A, "MV"), "vstg": (0x3B, "MV"),
-    "mma": (0x3D, "VVV"), "bar": (0x3E, "N"),
+    "mma": (0x3D, "VVV"), "mma.f16": (0x3D, "VVV"), "mma.bf16": (0x3D, "VVV"),
+    "bar": (0x3E, "N"),
 }
-OPNAME = {code: name for name, (code, _) in OPS.items()}
+OPNAME = {code: name for name, (code, _) in OPS.items() if "." not in name}
 
 SGET_WAVE_ID, SGET_NWAVES, SGET_LANES, SGET_CU_ID, SGET_CYCLES, SGET_QUAD_ID = range(6)
 
@@ -167,7 +168,7 @@ def assemble(src, symbols=None):
             rd, ra, rb = (_reg(o, "s", line) for o in ops)
         elif fmt == "VVV":
             rd, ra, rb = (_reg(o, "v", line) for o in ops)
-            if mn == "mma" and rd % 2:
+            if mn.startswith("mma") and rd % 2:
                 raise AsmError(f"line {line}: mma destination must be an even v register")
         elif fmt == "VVS":
             rd, ra, rb = _reg(ops[0], "v", line), _reg(ops[1], "v", line), _reg(ops[2], "s", line)
@@ -209,6 +210,7 @@ def assemble(src, symbols=None):
             word |= (rb << 14) | (imm & 0x3FFF)
         elif fmt in ("SSS", "VVV", "VVS", "VV"):
             word |= rb << 14
+            word |= {"mma.f16": fp32.FP16, "mma.bf16": fp32.BF16}.get(mn, 0)
         else:
             word |= imm & 0x3FFFF
         words.append(word)
@@ -363,9 +365,20 @@ class TCUModel:
             # one independent 4x8 x 8x4 product per 8-lane group
             lo, hi = rd & ~1, rd | 1
             new_lo, new_hi = list(v[lo]), list(v[hi])
+            kind = ins & 3
             for g in range(0, L, 8):
                 acc = v[lo][g:g + 8] + v[hi][g:g + 8]
                 out = []
+                if kind in (fp32.FP16, fp32.BF16):
+                    for r in range(4):
+                        arow = A[g + 2 * r] | (A[g + 2 * r + 1] << 32)
+                        xs = [(arow >> (16 * k)) & 0xFFFF for k in range(4)]
+                        for c in range(4):
+                            bcol = B[g + 2 * c] | (B[g + 2 * c + 1] << 32)
+                            ws = [(bcol >> (16 * k)) & 0xFFFF for k in range(4)]
+                            out.append(fp32.dot_acc(xs, ws, acc[4 * r + c], kind))
+                    new_lo[g:g + 8], new_hi[g:g + 8] = out[:8], out[8:]
+                    continue
                 for r in range(4):
                     arow = A[g + 2 * r] | (A[g + 2 * r + 1] << 32)
                     for c in range(4):

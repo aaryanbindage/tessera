@@ -306,6 +306,7 @@ module tcu_core #(
       .clk   (clk),
       .rst   (rst),
       .start (f_valid && mxu_go),
+      .kind  (f_ins[1:0]),
       .a     (va[256*g +: 256]),
       .b     (vb[256*g +: 256]),
       .c_lo  (vc_lo[256*g +: 256]),
