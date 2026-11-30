@@ -2,7 +2,7 @@
 # Memories (instruction memory, register files, scratch banks) are kept as
 # $mem cells, standing in for SRAM macros; everything else maps to gates.
 plugin -i slang
-read_slang -I rtl --top tcu_core rtl/tcu_valu.sv rtl/tcu_mxu.sv rtl/tcu_scratch.sv rtl/tcu_lsu.sv rtl/tcu_core.sv
+read_slang -I rtl rtl/tcu_fpu.sv rtl/tcu_cu.sv --top tcu_cu rtl/tcu_valu.sv rtl/tcu_mxu.sv rtl/tcu_scratch.sv rtl/tcu_lsu.sv rtl/tcu_core.sv
 hierarchy -check -top tcu_core
 proc
 flatten

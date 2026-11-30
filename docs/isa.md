@@ -76,7 +76,7 @@ jump offsets are in instructions, relative to the branch itself.
 | slui | 0B | `slui sd, imm` | sd = imm18 << 14 |
 | beq / bne / blt | 0C–0E | `beq sa, sb, label` | branch if equal / not equal / signed less-than |
 | jmp | 0F | `jmp label` | pc += imm18 |
-| sget | 10 | `sget sd, sel` | 0 wave id, 1 waves launched, 2 lanes, 3 CU id, 4 cycle counter |
+| sget | 10 | `sget sd, sel` | 0 wave id (CU-wide), 1 waves launched, 2 lanes, 3 CU id, 4 cycle counter, 5 quadrant id |
 | sld | 11 | `sld sd, [sa+imm]` | sd = global[sa + imm] |
 | sst | 12 | `sst sd, [sa+imm]` | global[sa + imm] = sd |
 
@@ -96,6 +96,21 @@ jump offsets are in instructions, relative to the branch itself.
 | vredsum | 30 | `vredsum sd, va` | sd = Σ active lanes of va |
 | vcmplt / vcmpeq | 31–32 | `vcmplt va, vb` | mask = va < vb (signed) / va == vb |
 | maskall / masknot | 33–34 | `maskall` | mask = all ones / ~mask |
+
+### Vector floating point
+
+IEEE-754 binary32, round to nearest even, subnormals supported (no flush to
+zero), and every NaN result is the default NaN `0x7FC00000`. There are no
+exception flags.
+
+| Op | Hex | Syntax | Operation per active lane i |
+|---|---|---|---|
+| vfadd / vfsub / vfmul | 14–16 | `vfadd vd, va, vb` | vd = va ∘ vb, exactly rounded |
+| vfma | 17 | `vfma vd, va, vb` | vd = va × vb + vd with a single rounding |
+| vfmin / vfmax | 18–19 | `vfmin vd, va, vb` | NaN if either is NaN; −0 < +0 |
+| vfcmplt / vfcmpeq | 1A–1B | `vfcmplt va, vb` | mask = va < vb / va == vb; false on NaN; +0 == −0 |
+| vcvtif | 1C | `vcvtif vd, va` | int32 → float, rounded |
+| vcvtfi | 1D | `vcvtfi vd, va` | float → int32, truncated; saturates; NaN → 0 |
 
 ### Memory, matrix, sync
 

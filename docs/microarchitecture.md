@@ -11,18 +11,18 @@ Each section is marked with its status:
 
 ## 1. Scope of the RTL
 
-The RTL implements one **Tessera Compute Unit quadrant**: the scheduling,
-execution, scratch memory, matrix and load/store machinery that the Matrix Sea
-replicates. It is scaled down so it simulates and synthesizes on a laptop:
+The RTL implements one **Tessera Compute Unit** (`tcu_cu`): NQUAD quadrants
+(`tcu_core`) sharing a tile scratch, a global memory port and a CU-wide
+barrier. It is parameterised; the tests run it in two configurations:
 
-| Parameter | RTL | Production CU (spec) |
-|---|---|---|
-| Lanes per quadrant | 8 | 32 |
-| Quadrants per CU | 1 | 4 (128 lanes) |
-| Wave slots per quadrant | 4 | 12 |
-| Data types | INT32, INT8 dot products | adds FP32, FP16, BF16, FP8, FP4 |
-| Matrix unit | INT8, 32 MAC/clk, 4×8×4 per op | 256 FP16 FMA/clk per quadrant |
-| Tile scratch | 4 KB, 8 banks | 256 KB per CU, 32 banks |
+| Parameter | `quad` test config | `prod` config (RTL) | Production CU (spec) |
+|---|---|---|---|
+| Lanes per quadrant | 8 | 32 | 32 |
+| Quadrants per CU | 1 | 4 (128 lanes) | 4 (128 lanes) |
+| Wave slots per quadrant | 4 | 12 (48 per CU) | 12 |
+| Data types | INT32, INT8 dot, FP32 | INT32, INT8 dot, FP32 | adds FP16, BF16, FP8, FP4 |
+| Matrix unit | INT8, one 4×8×4 per 8 lanes | INT8, 4 groups per quadrant | 256 FP16 FMA/clk per quadrant |
+| Tile scratch | 4 KB, 8 banks | 256 KB, 32 banks | 256 KB per CU, 32 banks |
 | Instructions in flight per wave | 1 | up to 4 with a scoreboard |
 | Global memory port | 1 outstanding request per wave, in-order responses | 64 outstanding misses per CU |
 | Texture, ray tracing, ROP | none | see section 5 |
@@ -268,7 +268,8 @@ command is issued, so PIM never sees stale data.
 
 | Item | Status |
 |---|---|
-| TVX golden model (`tools/tvx.py`) | done |
+| TVX golden model (`tools/tvx.py`) | done, any lane count and quadrant count |
+| FP32 unit (`tcu_fpu`) against an exact rational reference (`tools/fp32.py`) | 300,000 vectors, 0 mismatches; reference cross-checked against hardware floats on 372k adds/muls; round-half-up and dropped-sticky mutants caught |
 | Directed tests: vector add, barrier reduction, INT8 matmul on MMA, masked ReLU, scratch rotation, barrier exchange | pass, at 3-cycle and 20–35-cycle memory latency |
 | Constrained-random differential tests | 500/500 pass (seed 2026), random memory latency and jitter |
 | Mutation check: 8 injected RTL bugs | 6 caught; the 2 survivors remove logically unreachable checks |
@@ -280,10 +281,10 @@ command is issued, so PIM never sees stale data.
 
 1. More than one instruction in flight per wave, with a scoreboard, so a
    single wave can overlap its own memory accesses.
-2. FP32 FMA lanes and FP16/BF16 matrix modes.
+2. FP16/BF16 matrix modes (FP32 vector lanes are done).
 3. Banked vector register file with operand collector, replacing the array
    model.
-4. Scale to 32 lanes and 12 waves; build a 4-quadrant CU.
+4. Pipeline the FPU (combinational today) into 4 stages with result timing in the scoreboard.
 5. CU L1 cache and a mesh router; connect two CUs.
 6. Formal property checks on the scheduler, barrier and LSU handshake.
 7. Synthesis and timing against an open PDK (SkyWater 130 or IHP SG13G2) to
