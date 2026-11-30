@@ -10,7 +10,8 @@ specification.
 | `rtl/` | Synthesizable SystemVerilog for a full compute unit (4 quadrants in production config) |
 | `tb/` | Testbench with a configurable-latency memory model |
 | `tools/tvx.py` | TVX assembler and golden reference model |
-| `tools/fp32.py`, `tools/test_fpu.py` | Exact IEEE-754 reference and FPU unit test |
+| `tools/fp32.py`, `tools/test_fpu.py`, `tools/test_mxu.py` | Exact IEEE-754 reference; FPU and matrix-unit tests |
+| `formal/` | SymbiYosys proofs for the load/store unit and memory arbiter |
 | `tools/run_tests.py` | Directed and constrained-random differential tests |
 | `syn/synth.ys` | Yosys gate-level synthesis script |
 | `docs/isa.md` | TVX instruction set reference |
@@ -24,9 +25,11 @@ quadrants (`tcu_core`), each a multithreaded SIMD core where 12 waves share a
 CU. Each quadrant has:
 
 - a scalar unit and a vector ALU with lane masking, INT8 dot products and reductions
-- an IEEE-754 FP32 unit per lane: fused multiply-add, add, sub, mul, min, max,
-  compare and int conversions, exactly rounded with subnormals
-- one matrix unit per 8 lanes, each computing 4×4 INT32 += 4×8 INT8 × 8×4 INT8 in 4 cycles
+- an IEEE-754 FP32 unit per lane: a 3-stage pipelined fused multiply-add (also
+  add, sub, mul) plus single-cycle min, max, compare and int conversions, all
+  exactly rounded with subnormals
+- one matrix unit per 8 lanes: INT8 4×8×4 with INT32 accumulate, or FP16/BF16
+  4×4×4 with FP32 accumulate as exact dot products rounded once, 4 cycles each
 - a pipelined global load/store unit, wave barriers, replay on busy units, counters
 
 The quadrants share a 32-bank, 256 KB tile scratch that serves unaligned
@@ -46,6 +49,8 @@ You need Python 3 and [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-b
 python tools/run_tests.py                     # both configs (prod takes ~10 min)
 python tools/run_tests.py --config quad --random 500 --seed 2026
 python tools/test_fpu.py --n 300000           # FPU against the exact reference
+python tools/test_mxu.py --n 10000            # FP16/BF16 matrix modes
+cd formal && sby -f lsu.sby && sby -f memarb.sby
 verilator --lint-only -Wall -Wno-UNUSEDPARAM -Irtl --top-module tcu_cu     -GLANES=32 -GNWAVES=12 -GNQUAD=4 -GSCRATCH_WORDS=65536 rtl/*.sv
 yosys -l build/synth.log syn/synth.ys         # gate counts in build/synth_stat.txt
 ```
@@ -58,13 +63,14 @@ Directed tests also check against results computed independently in Python.
 
 | Check | Result |
 |---|---|
-| Directed tests, `prod` config (8 kernels × 2 memory latencies, 48 waves) | 16/16 pass |
-| Directed tests, `quad` config | 16/16 pass |
-| Constrained-random differential tests, `quad` | 500/500 pass (seed 2026) |
-| Constrained-random differential tests, `prod` | 4/4 pass, 1–48 waves |
-| FP32 unit vs exact reference | 300,000 vectors, 0 mismatches |
-| Injected-bug checks | 8 RTL mutations: 6 caught, 2 survivors remove unreachable checks; 2 FPU rounding mutations caught |
-| Verilator `-Wall` lint, both configs | clean |
+| `prod` config (4 × 32 lanes × 12 waves): 10 kernels × 2 memory latencies + 6 random | 26/26 pass |
+| `cu4` config (4 × 8 lanes × 3 waves): directed + 150 random | 170/170 pass |
+| `quad` config (1 × 8 lanes × 4 waves): directed + 500 random (seed 2026) | 520/520 pass |
+| FP32 FMA (pipelined) and FPU vs exact reference | 300,000 vectors, 0 mismatches |
+| FP16/BF16 matrix modes vs exact reference | 160,000 dot products, 0 mismatches |
+| Formal proofs (k-induction): LSU, CU memory arbiter | proven; 10/10 injected bugs break the proofs |
+| Injected-bug checks in simulation | FPU 2/2, MXU 7/7, FMA wake-up and mask 2/2, earlier core 6/8 (2 unreachable) |
+| Verilator `-Wall` lint, all configs | clean |
 
 Peak observed throughput in `prod`: 3.75 instructions per cycle across the 4
 quadrants (masked ReLU), 2.1 on a bandwidth-bound vector add.

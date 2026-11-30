@@ -133,6 +133,23 @@ accumulates into a 4×4 int32 matrix held in two registers. `vd` must be even.
 Larger products are tiled: an 8×16 by 16×8 product is four output tiles of two
 `mma` steps each (see `t_matmul_mma` in `tools/run_tests.py`).
 
+With more than 8 lanes, each 8-lane group of the registers is an independent
+`mma` problem, so a 32-lane quadrant does four per instruction.
+
+### mma.f16 / mma.bf16
+
+`mma.f16 vd, va, vb` and `mma.bf16 vd, va, vb` (same opcode, instruction bits
+[1:0] = 1 or 2) compute C[4×4 fp32] = C + A[4×4] × B[4×4] with 16-bit inputs.
+Row r of A and column c of B are still lanes 2r, 2r+1 and 2c, 2c+1; element k
+is halfword k of that 64-bit slice. C has the same layout as integer `mma`.
+
+Each output is an exact dot product with a single rounding:
+`round_fp32(C[r][c] + Σₖ A[r][k] × B[k][c])`, round to nearest even, with
+subnormal inputs and results. A NaN input, inf × 0 or infinities of both signs
+give the default NaN; an exact zero sum is +0. Results do not depend on
+summation order.
+
+
 ## Pseudo-instructions
 
 | Pseudo | Expands to |

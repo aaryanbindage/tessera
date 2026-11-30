@@ -20,12 +20,13 @@ barrier. It is parameterised; the tests run it in two configurations:
 | Lanes per quadrant | 8 | 32 | 32 |
 | Quadrants per CU | 1 | 4 (128 lanes) | 4 (128 lanes) |
 | Wave slots per quadrant | 4 | 12 (48 per CU) | 12 |
-| Data types | INT32, INT8 dot, FP32 | INT32, INT8 dot, FP32 | adds FP16, BF16, FP8, FP4 |
-| Matrix unit | INT8, one 4×8×4 per 8 lanes | INT8, 4 groups per quadrant | 256 FP16 FMA/clk per quadrant |
+| Data types | INT32, INT8, FP32; FP16/BF16 matrix | same | adds FP8, FP4 |
+| Matrix unit | INT8 4×8×4 or FP16/BF16 4×4×4 per 8 lanes | 4 groups per quadrant | 256 FP16 FMA/clk per quadrant |
+| FP32 FMA | 3-stage pipeline per lane | same | 4 stages at target clock |
 | Tile scratch | 4 KB, 8 banks | 256 KB, 32 banks | 256 KB per CU, 32 banks |
-| Instructions in flight per wave | 1 | up to 4 with a scoreboard |
-| Global memory port | 1 outstanding request per wave, in-order responses | 64 outstanding misses per CU |
-| Texture, ray tracing, ROP | none | see section 5 |
+| Instructions in flight per wave | 1 | 1 | up to 4 with a scoreboard |
+| Global memory port | 1 outstanding request per wave, in-order responses | same, round-robin over quadrants | 64 outstanding misses per CU |
+| Texture, ray tracing, ROP | none | none | see section 5 |
 
 Everything outside that table (CPU cores, caches, fabric, memory controllers,
 PIM, power management) is specified below but not implemented.
@@ -146,14 +147,33 @@ serialises only on bank conflicts.
 
 ### 4.4 Matrix unit (RTL)
 
+One MXU per 8-lane group; all groups of a quadrant run in lockstep.
+
 `mma` computes C[4×4 int32] += A[4×8 int8] × B[8×4 int8]. The MXU captures
 both operands and the accumulator at issue, then computes one output row per
 cycle: 4 outputs × 8 MACs = 32 INT8 MACs per cycle. The result returns after 4
 cycles. A is row-major and B column-major, so row r of A and column c of B are
 the same 64-bit slice shape and one 8-way dot product produces each output.
 
-Production tensor blocks add FP16, BF16, FP8 and FP4 with FP32 accumulation and
-are 8× wider per quadrant.
+`mma.f16` / `mma.bf16` take 4×4 16-bit tiles (the same 64-bit row and
+column slices) and accumulate into FP32. Each output is an exact dot product:
+products are formed exactly and added with C in a 532-bit fixed-point
+(Kulisch) accumulator whose LSB is 2⁻²⁶⁶, the smallest BF16 product, then
+rounded once. The result is independent of summation order, so it is
+bit-reproducible across tilings. The exact accumulator is wide: production
+would keep the exact semantics with a narrower alignment window plus sticky
+logic, proven equivalent against this datapath.
+
+Production tensor blocks add FP8 and FP4 and are 8× wider per quadrant.
+
+### 4.4a FP32 FMA pipeline (RTL)
+
+`vfadd`, `vfsub`, `vfmul` and `vfma` issue to `tcu_fmau`: one `tcu_fma` per
+lane, fully pipelined with latency 3 (operand registers; unpack, multiply,
+align and add; normalise and round). It accepts one instruction per cycle and
+never stalls. The issuing wave parks until the result is written back, like a
+memory access, and a tag carries the wave, register and lane mask through the
+pipeline. Min/max, compares and conversions stay single-cycle in the VALU.
 
 ### 4.5 Load/store unit (RTL)
 
@@ -269,23 +289,27 @@ command is issued, so PIM never sees stale data.
 | Item | Status |
 |---|---|
 | TVX golden model (`tools/tvx.py`) | done, any lane count and quadrant count |
-| FP32 unit (`tcu_fpu`) against an exact rational reference (`tools/fp32.py`) | 300,000 vectors, 0 mismatches; reference cross-checked against hardware floats on 372k adds/muls; round-half-up and dropped-sticky mutants caught |
-| Directed tests: vector add, barrier reduction, INT8 matmul on MMA, masked ReLU, scratch rotation, barrier exchange | pass, at 3-cycle and 20–35-cycle memory latency |
+| FP32 unit (`tcu_fma`, `tcu_fpu`) against an exact rational reference (`tools/fp32.py`) | 300,000 vectors through the pipelined FMA at full rate, 0 mismatches; reference cross-checked against hardware floats on 372k adds/muls; round-half-up and dropped-sticky mutants caught |
+| FP16/BF16 matrix modes (`tools/test_mxu.py`) | 160,000 dot products, 0 mismatches; 7/7 injected bugs caught (rounding, sticky, alignment, subnormal clamp, inf−inf, zero sign, BF16 subnormal exponent) |
+| Formal proofs (SymbiYosys, k-induction): `tcu_lsu` | no overflow, every in-flight op has a tag, in-order tag return, valid/ready stability; 5/5 injected bugs fail the proof |
+| Formal proofs: `tcu_memarb` (CU memory arbiter) | responses reach the issuing quadrant, none unowed, FIFO capacity, round-robin fairness ≤ NQUAD−1; 4 and 3 quadrants; 5/5 injected bugs fail the proof |
+| Directed tests: vector add, barrier reduction, INT8/FP16/BF16 matmul on MMA, masked ReLU, scratch rotation, barrier exchange, FP32 kernel | pass in `quad`, `cu4` and `prod` configs, at 3-cycle and 20–35-cycle memory latency |
 | Constrained-random differential tests | 500/500 pass (seed 2026), random memory latency and jitter |
 | Mutation check: 8 injected RTL bugs | 6 caught; the 2 survivors remove logically unreachable checks |
 | Verilator lint (`-Wall`) | clean |
 | Yosys synthesis | see README for gate counts |
-| Formal checks, coverage collection, timing on a real cell library | not started |
+| Formal on the scheduler and barrier, coverage collection, timing on a real cell library | not started |
 
 ## 14. Next RTL milestones
 
 1. More than one instruction in flight per wave, with a scoreboard, so a
    single wave can overlap its own memory accesses.
-2. FP16/BF16 matrix modes (FP32 vector lanes are done).
+2. FP8/FP4 matrix modes; a narrower FP accumulator proven equivalent to the
+   exact one.
 3. Banked vector register file with operand collector, replacing the array
    model.
-4. Pipeline the FPU (combinational today) into 4 stages with result timing in the scoreboard.
+4. Formal proofs for the wave scheduler, barrier and scratch arbiter.
 5. CU L1 cache and a mesh router; connect two CUs.
-6. Formal property checks on the scheduler, barrier and LSU handshake.
+6. Equivalence check of the pipelined FMA against the combinational reference.
 7. Synthesis and timing against an open PDK (SkyWater 130 or IHP SG13G2) to
    get real area and frequency numbers.
