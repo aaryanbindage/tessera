@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 IMEM_DEPTH = 256
 M32 = 0xFFFFFFFF
-RTL = ["tcu_fpu.sv", "tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv",
+RTL = ["tcu_fpu.sv", "tcu_fma.sv", "tcu_fmau.sv", "tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv",
        "tcu_core.sv", "tcu_cu.sv"]
 
 CONFIGS = {

@@ -8,8 +8,8 @@
 // approach GPUs use. With 3 or more ready waves the quadrant issues one
 // instruction per cycle.
 //
-// Long-latency ops (global memory, MMA) leave the pipeline and park the wave
-// until the unit completes. If a unit or the shared scratch is busy, the
+// Long-latency ops (global memory, MMA, FP add/mul/FMA) leave the pipeline and
+// park the wave until the unit completes. If a unit or the shared scratch is busy, the
 // instruction is replayed.
 //
 // A compute unit (tcu_cu) holds NQUAD quadrants that share the tile scratch,
@@ -161,7 +161,7 @@ module tcu_core #(
 
   logic             lsu_can_accept, lsu_idle, mxu_busy;
   logic             s_we, v_we, scr_op, scr_we_c, scr_load;
-  logic             lsu_go, lsu_we_c, lsu_wide_c, mxu_go, replay, is_halt, is_bar;
+  logic             lsu_go, lsu_we_c, lsu_wide_c, mxu_go, fma_go, replay, is_halt, is_bar;
   logic             mask_we;
   logic [LANES-1:0] mask_new;
   logic [31:0]      s_res;
@@ -178,6 +178,7 @@ module tcu_core #(
     lsu_we_c   = 1'b0;
     lsu_wide_c = 1'b0;
     mxu_go     = 1'b0;
+    fma_go     = 1'b0;
     replay     = 1'b0;
     is_halt    = 1'b0;
     is_bar     = 1'b0;
@@ -217,9 +218,11 @@ module tcu_core #(
 
       OP_VADD, OP_VSUB, OP_VMUL, OP_VAND, OP_VOR, OP_VXOR, OP_VSHL, OP_VSHR,
       OP_VSRA, OP_VMIN, OP_VMAX, OP_VADDS, OP_VMULS, OP_VBCAST, OP_VLANE,
-      OP_VMAC, OP_VDP4,
-      OP_VFADD, OP_VFSUB, OP_VFMUL, OP_VFMA, OP_VFMIN, OP_VFMAX, OP_VCVTIF, OP_VCVTFI:
+      OP_VMAC, OP_VDP4, OP_VFMIN, OP_VFMAX, OP_VCVTIF, OP_VCVTFI:
         v_we = 1'b1;
+
+      OP_VFADD, OP_VFSUB, OP_VFMUL, OP_VFMA:
+        fma_go = 1'b1;  // fully pipelined: never busy
 
       OP_VCMPLT, OP_VCMPEQ, OP_VFCMPLT, OP_VFCMPEQ:
                        begin mask_we = 1'b1; mask_new = valu_cmp;  end
@@ -321,6 +324,33 @@ module tcu_core #(
   assign mxu_busy = mxu_busy_g[0];
   assign mxu_done = mxu_done_g[0];
 
+  // FP add/sub/mul/FMA pipeline. Its tag names the destination.
+  localparam int FTAGW = WW + 4 + LANES;
+
+  logic             fma_busy, fma_done;
+  logic [VW-1:0]    fma_y;
+  logic [FTAGW-1:0] fma_tag;
+  logic [WW-1:0]    fma_wave;
+  logic [3:0]       fma_rd;
+  logic [LANES-1:0] fma_lmask;
+
+  assign {fma_wave, fma_rd, fma_lmask} = fma_tag;
+
+  tcu_fmau #(.LANES(LANES), .TAGW(FTAGW)) u_fmau (
+    .clk      (clk),
+    .rst      (rst),
+    .start    (f_valid && fma_go),
+    .op       (op),
+    .a        (va),
+    .b        (vb),
+    .c        (vc),
+    .tag      ({f_wave, rd, cur_mask}),
+    .busy     (fma_busy),
+    .done     (fma_done),
+    .done_tag (fma_tag),
+    .y        (fma_y)
+  );
+
   // MMA bookkeeping: which wave and register pair receive the result.
   logic [WW-1:0] mxu_wave;
   logic [3:0]    mxu_rd;
@@ -346,7 +376,7 @@ module tcu_core #(
 
   assign bar_all  = &(at_bar | ~active);
   assign bar_any  = |at_bar;
-  assign all_idle = !(|active) && !f_valid && !w_valid && lsu_idle && !mxu_busy;
+  assign all_idle = !(|active) && !f_valid && !w_valid && lsu_idle && !mxu_busy && !fma_busy;
   assign busy     = running;
 
   always_ff @(posedge clk) begin
@@ -406,7 +436,7 @@ module tcu_core #(
         w_sres      <= s_res;
         w_vres      <= valu_y;
         w_lmask     <= cur_mask;
-        w_set_ready <= !(lsu_go || mxu_go || is_halt);
+        w_set_ready <= !(lsu_go || mxu_go || fma_go || is_halt);
 
         if (mxu_go) begin
           mxu_wave <= f_wave;
@@ -434,6 +464,10 @@ module tcu_core #(
             sreg[{lsu_wave, lsu_rd}] <= lsu_rdata[31:0];
         end
         ready[lsu_wave] <= 1'b1;
+      end
+      if (fma_done) begin
+        vreg[{fma_wave, fma_rd}] <= lane_merge(vreg[{fma_wave, fma_rd}], fma_y, fma_lmask);
+        ready[fma_wave]          <= 1'b1;
       end
       if (mxu_done) begin
         vreg[{mxu_wave, mxu_rd}]        <= mxu_d_lo;

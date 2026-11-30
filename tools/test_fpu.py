@@ -1,4 +1,4 @@
-"""Check tcu_fpu against the exact reference in fp32.py.
+"""Check tcu_fma and tcu_fpu against the exact reference in fp32.py.
 
 Vectors mix uniformly random bit patterns with values chosen to hit the hard
 cases: subnormals, zeros of both signs, infinities, NaNs, values near overflow
@@ -71,7 +71,7 @@ def main():
     os.makedirs(BUILD, exist_ok=True)
     vvp = os.path.join(BUILD, "tb_fpu.vvp")
     res = subprocess.run([find_tool("iverilog"), "-g2012", "-o", vvp,
-                          os.path.join(ROOT, "rtl", "tcu_fpu.sv"),
+                          os.path.join(ROOT, "rtl", "tcu_fpu.sv"), os.path.join(ROOT, "rtl", "tcu_fma.sv"),
                           os.path.join(ROOT, "tb", "tb_fpu.sv")], capture_output=True, text=True)
     if res.returncode:
         sys.exit("iverilog failed:\n" + res.stderr)
