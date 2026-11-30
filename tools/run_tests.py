@@ -283,10 +283,49 @@ def t_single_wave(rng):
     return asm, mem, 1, check
 
 
+def t_barrier_exchange(rng):
+    # Wave w does 4*w extra global loads, publishes a vector to scratch slot w,
+    # waits at the barrier, then reads its neighbour's slot. Releasing the
+    # barrier early makes fast waves read slots that are not written yet.
+    data = [rng.getrandbits(32) for _ in range(32)]
+    asm = """
+        sget s1, 0
+        sget s2, 1
+        li   s3, 8
+        smul s4, s1, s3     # my slot / my data
+        li   s5, 0
+        li   s6, 4
+        smul s6, s6, s1     # delay loads for this wave
+    delay:
+        beq  s5, s6, ready
+        vldg v9, [s4+0]
+        saddi s5, s5, 1
+        jmp  delay
+    ready:
+        vldg v1, [s4+0]
+        vsts v1, [s4+0]
+        bar
+        saddi s7, s1, 1     # neighbour = (w + 1) mod waves
+        blt  s7, s2, nowrap
+        li   s7, 0
+    nowrap:
+        smul s7, s7, s3
+        vlds v2, [s7+0]
+        vstg v2, [s4+512]
+        halt
+    """
+
+    def check(out):
+        return [f"wave {w}" for w in range(4)
+                for i in range(8) if out[512 + 8 * w + i] != data[8 * ((w + 1) % 4) + i]]
+    return asm, data, 4, check
+
+
 DIRECTED = [
     ("vadd", t_vadd),
     ("vadd_1wave", t_single_wave),
     ("dot_barrier", t_dot_barrier),
+    ("barrier_exchange", t_barrier_exchange),
     ("matmul_mma", t_matmul_mma),
     ("relu_mask", t_relu_mask),
     ("scratch_rotation", t_scratch_rotation),

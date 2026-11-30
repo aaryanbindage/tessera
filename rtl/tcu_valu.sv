@@ -25,7 +25,7 @@ module tcu_valu #(
   endfunction
 
   always_comb begin : lanes
-    logic [31:0] ai, bi, ci, yi;
+    logic [31:0] ai, bi, ci, yi, prod;
     y      = '0;
     cmp    = '0;
     redsum = 32'd0;
@@ -33,10 +33,12 @@ module tcu_valu #(
       ai = a[32*i +: 32];
       bi = b[32*i +: 32];
       ci = c[32*i +: 32];
+      // One shared 32x32 multiplier per lane serves VMUL, VMULS and VMAC.
+      prod = ai * ((op == OP_VMULS) ? s : bi);
       case (op)
         OP_VADD:   yi = ai + bi;
         OP_VSUB:   yi = ai - bi;
-        OP_VMUL:   yi = ai * bi;
+        OP_VMUL:   yi = prod;
         OP_VAND:   yi = ai & bi;
         OP_VOR:    yi = ai | bi;
         OP_VXOR:   yi = ai ^ bi;
@@ -46,10 +48,10 @@ module tcu_valu #(
         OP_VMIN:   yi = ($signed(ai) < $signed(bi)) ? ai : bi;
         OP_VMAX:   yi = ($signed(ai) > $signed(bi)) ? ai : bi;
         OP_VADDS:  yi = ai + s;
-        OP_VMULS:  yi = ai * s;
+        OP_VMULS:  yi = prod;
         OP_VBCAST: yi = s;
         OP_VLANE:  yi = i;
-        OP_VMAC:   yi = ci + ai * bi;
+        OP_VMAC:   yi = ci + prod;
         OP_VDP4:   yi = ci + dot4(ai, bi);
         default:   yi = 32'd0;
       endcase
