@@ -1,4 +1,4 @@
-// Vector FMA unit: one pipelined tcu_fma per lane, latency 3, accepts one
+// Vector FMA unit: one pipelined tcu_fma per lane, latency 7, accepts one
 // instruction per cycle. Executes VFADD, VFSUB, VFMUL and VFMA by choosing
 // the FMA operands; a tag (the destination wave, register and lane mask)
 // travels alongside each instruction and comes back with its result.
@@ -21,7 +21,7 @@ module tcu_fmau #(
 );
   `include "tcu_defs.svh"
 
-  localparam int          LAT         = 3;
+  localparam int          LAT         = 7;   // tcu_fma latency
   localparam logic [31:0] FP_ONE      = 32'h3F800000;
   localparam logic [31:0] FP_NEG_ZERO = 32'h80000000;
 

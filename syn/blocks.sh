@@ -10,7 +10,7 @@ for spec in "tcu_rrarb:-G N=12" "tcu_lsu:-G LANES=8 -G DEPTH=12 -G TAGW=20" "tcu
   cat > build/syn/$top.ys <<YS
 plugin -i slang
 read_slang -I rtl $params --top $top rtl/$top.sv
-synth -flatten -top $top -noabc
+synth -flatten -booth -top $top -noabc
 abc -g AND,NAND,OR,NOR,XOR,XNOR,ANDNOT,ORNOT,MUX
 opt_clean
 tee -q -o build/syn/$top.stat stat

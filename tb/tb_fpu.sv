@@ -1,9 +1,9 @@
-// Unit testbench for tcu_fma (pipelined, latency 3) and tcu_fpu (combinational):
+// Unit testbench for tcu_fma (pipelined, latency 7) and tcu_fpu (combinational):
 // reads (a, b, c) triples, issues one per cycle, writes every output.
 // Plusargs: +in=<hex, 3 words per vector> +out=<file> +n=<vectors>
 module tb_fpu;
   localparam int MAXN = 400000;
-  localparam int LAT  = 3;
+  localparam int LAT  = 7;
 
   logic [31:0] a, b, c, y, min_y, max_y, cvt_if_y, cvt_fi_y;
   logic        lt, eq, clk = 0;
