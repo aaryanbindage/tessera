@@ -16,6 +16,8 @@ for top in $BLOCKS; do
     tcu_lsu)    P="-G LANES=8 -G DEPTH=12 -G TAGW=20" ;;
     tcu_memarb) P="-G NQUAD=4 -G DEPTH=48" ;;
     tcu_core)   P="-G LANES=8 -G NWAVES=4 -G IMEM_DEPTH=256" ;;
+    tcu_scratch) P="-G LANES=8 -G WORDS=1024" ;;
+    tcu_l1)     P="-G LANES=8 -G SETS=16 -G DEPTH=12" ;;
     tcu_mxu)    P="" ;;
     *)          P="" ;;
   esac

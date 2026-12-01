@@ -41,6 +41,10 @@ CONFIGS = {
     # test chip: everything driven through the Wishbone port (tb_tc)
     "tc": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, L1_SETS=16,
                random=30, TB="tb_tc"),
+    # the tapeout configuration: sized to fit the Caravel user area (caravel/README.md)
+    "tc_tapeout": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=256, GMEM_WORDS=4096, L1_SETS=0,
+                       random=30, TB="tb_tc", DEFINES=["TESSERA_SKY130_SRAM"],
+                       EXTRA=["caravel/macros/sky130_sram_2kbyte_1rw1r_32x512_8.sim.v"]),
     # same, with the global-memory banks as SkyWater 130 OpenRAM macro models
     "tc_sram": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, L1_SETS=16,
                     random=10, TB="tb_tc", DEFINES=["TESSERA_SKY130_SRAM"],
