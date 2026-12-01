@@ -25,11 +25,12 @@ quadrants (`tcu_core`), each a multithreaded SIMD core where 12 waves share a
 CU. Each quadrant has:
 
 - a scalar unit and a vector ALU with lane masking, INT8 dot products and reductions
-- an IEEE-754 FP32 unit per lane: a 3-stage pipelined fused multiply-add (also
+- an IEEE-754 FP32 unit per lane: a 7-stage pipelined fused multiply-add (also
   add, sub, mul) plus single-cycle min, max, compare and int conversions, all
   exactly rounded with subnormals
-- one matrix unit per 8 lanes: INT8 4×8×4 with INT32 accumulate, or FP16/BF16
-  4×4×4 with FP32 accumulate as exact dot products rounded once, 4 cycles each
+- one matrix unit per 8 lanes: INT8 4×8×4 with INT32 accumulate in 4 cycles, or
+  FP16/BF16/FP8/FP4 with FP32 accumulate as exact dot products rounded once,
+  through a sequential carry-save exact accumulator (40-88 cycles)
 - a pipelined global load/store unit, wave barriers, replay on busy units, counters
 
 The quadrants share a 32-bank, 256 KB tile scratch that serves unaligned

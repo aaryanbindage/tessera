@@ -22,7 +22,7 @@ barrier. It is parameterised; the tests run it in two configurations:
 | Wave slots per quadrant | 4 | 12 (48 per CU) | 12 |
 | Data types | INT32, INT8, FP32; FP16/BF16 matrix | same | adds FP8, FP4 |
 | Matrix unit | INT8 4×8×4 or FP16/BF16 4×4×4 per 8 lanes | 4 groups per quadrant | 256 FP16 FMA/clk per quadrant |
-| FP32 FMA | 3-stage pipeline per lane | same | 4 stages at target clock |
+| FP32 FMA | 7-stage pipeline per lane | same | same |
 | Tile scratch | 4 KB, 8 banks | 256 KB, 32 banks | 256 KB per CU, 32 banks |
 | Instructions in flight per wave | 1 in pipeline + any number of long ops (scoreboard) | same | same |
 | L1 data cache | none (`quad`), 16 lines (`cu4`) | 64 lines × 128 B = 8 KB | 128 KB per CU |
@@ -103,7 +103,7 @@ freely.
                ┌─────────────┼───────────────────┐
         ┌──────┴──────┐ ┌────┴────────┐ ┌────────┴────┐
         │ LSU         │ │ FMA pipe    │ │ MXU         │
-        │ global mem  │ │ 3 cycles    │ │ 4 cycles    │
+        │ global mem  │ │ 7 cycles    │ │ 4-88 cycles │
         └─────────────┘ └─────────────┘ └─────────────┘
 ```
 
@@ -175,17 +175,30 @@ column slices) and accumulate into FP32. Each output is an exact dot product:
 products are formed exactly and added with C in a 532-bit fixed-point
 (Kulisch) accumulator whose LSB is 2⁻²⁶⁶, the smallest BF16 product, then
 rounded once. The result is independent of summation order, so it is
-bit-reproducible across tilings. The exact accumulator is wide: production
-would keep the exact semantics with a narrower alignment window plus sticky
-logic, proven equivalent against this datapath.
+bit-reproducible across tilings.
+
+The FP modes are sequential so the exact accumulator stays small and fast.
+For each output row, the four columns add one term per cycle (C first, then
+one product per element) into 532-bit accumulators held in carry-save form:
+a step is a placement shift and one 3:2 compressor, with no carry chain. A
+finalize pipeline shared by the four columns then resolves each sum with a
+Kogge-Stone adder (sign and magnitude) and rounds it (tree leading-zero
+count, shift, round to nearest even). Per row that is K + 1 accumulate
+cycles plus 5 finalize cycles, so an MMA takes 40 cycles for FP16/BF16, 56
+for FP8 and 88 for FP4. On SkyWater 130 the unit is 0.55 mm² per 8-lane
+group. A wider production unit adds terms per cycle with more compressors
+in front of the same accumulator.
 
 Production tensor blocks are 8× wider per quadrant and add MX block scaling.
 
 ### 4.4a FP32 FMA pipeline (RTL)
 
 `vfadd`, `vfsub`, `vfmul` and `vfma` issue to `tcu_fmau`: one `tcu_fma` per
-lane, fully pipelined with latency 3 (operand registers; unpack, multiply,
-align and add; normalise and round). It accepts one instruction per cycle and
+lane, fully pipelined with latency 7 (operand registers; unpack and
+subnormal normalise; multiply with the addend aligned in parallel; add;
+leading-zero count; normalising shift; round). Leading-zero counts are
+log-depth trees, so the longest stage is the 24×24 multiplier: 6.7 ns of
+logic on SkyWater 130 HD cells. It accepts one instruction per cycle and
 never stalls. The issuing wave parks until the result is written back, like a
 memory access, and a tag carries the wave, register and lane mask through the
 pipeline. Min/max, compares and conversions stay single-cycle in the VALU.

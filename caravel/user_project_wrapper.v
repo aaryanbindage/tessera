@@ -6,8 +6,8 @@
 // GPIO: mprj_io[8] = busy, mprj_io[9] = done (outputs). Pads 0-7 stay with
 //   the management SoC (JTAG, flash, UART); all other pads are inputs.
 // Logic analyzer: unused.
-// Hardened flat: tessera_tc's standard cells and the SRAM macros are placed
-//   directly in the wrapper, so tessera_tc has no power pins of its own.
+// tessera_tc is hardened as a macro (with its SRAM macros inside) and placed
+// in this wrapper, as in the caravel_user_project flow.
 `default_nettype none
 module user_project_wrapper #(
   parameter BITS = 32
@@ -39,6 +39,10 @@ module user_project_wrapper #(
   wire busy, done, irq;
 
   tessera_tc u_tessera (
+`ifdef USE_POWER_PINS
+    .vccd1    (vccd1),
+    .vssd1    (vssd1),
+`endif
     .clk      (wb_clk_i),
     .rst      (wb_rst_i),
     .wb_stb   (wbs_stb_i),

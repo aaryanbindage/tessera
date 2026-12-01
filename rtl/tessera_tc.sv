@@ -23,6 +23,10 @@ module tessera_tc #(
   parameter int L1_SETS       = 0,
   parameter int GMEM_WORDS    = 4096
 ) (
+`ifdef USE_POWER_PINS
+  inout  wire         vccd1,      // hardened-macro power pins (unused in RTL)
+  inout  wire         vssd1,
+`endif
   input  logic        clk,
   input  logic        rst,
   input  logic        wb_stb,

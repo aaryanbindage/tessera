@@ -114,6 +114,23 @@ module tcu_mxu (
     return n;
   endfunction
 
+  // x + y + cin as a Kogge-Stone parallel-prefix adder: log2(AW) levels.
+  // Written out so synthesis cannot fall back to a 532-bit ripple chain.
+  function automatic logic [AW-1:0] add_ks(input logic [AW-1:0] x, input logic [AW-1:0] y,
+                                           input logic cin);
+    logic [AW-1:0] g, p, cy;
+    g = x & y;
+    p = x ^ y;
+    // level d: bit i combines with bit i-d; bits below d keep their value
+    for (int d = 1; d < AW; d = d * 2) begin
+      g = g | (p & (g << d));
+      p = p & ((p << d) | ~({AW{1'b1}} << d));
+    end
+    // g[i] / p[i] now span bits i..0: the carry into bit i+1
+    cy = {g[AW-2:0] | (p[AW-2:0] & {(AW-1){cin}}), cin};
+    return x ^ y ^ cy;
+  endfunction
+
   // ---------------------------------------------------------------- control
   typedef enum logic [1:0] {S_IDLE, S_INT, S_ACC, S_FIN} state_t;
   state_t     state;
@@ -207,7 +224,7 @@ module tcu_mxu (
     r      = ulp + LSB;                   // always >= 117, so guard bits exist
     mant   = 25'(fa_mag >> r);
     guard  = fa_mag[r-1];
-    sticky = |(fa_mag & ((AW'(1) << (r - 1)) - AW'(1)));
+    sticky = |(fa_mag << (AW + 1 - r));   // bits below the guard bit
     mant   = mant + 25'(guard & (sticky | mant[0]));
     if (mant[24]) begin
       mant = mant >> 1;
@@ -276,9 +293,13 @@ module tcu_mxu (
 
         S_FIN: begin
           if (fi < 3'd4) begin : stage_a
-            logic [AW-1:0] sum, neg;
-            sum     = cs_s[fi[1:0]] + cs_c[fi[1:0]];
-            neg     = ~cs_s[fi[1:0]] + ~cs_c[fi[1:0]] + AW'(2);   // -(s + c)
+            logic [AW-1:0] sum, neg, ns, nc;
+            // -(s + c) = ~s + ~c + 2: fold the 2 in with a 3:2 compressor
+            ns      = ~cs_s[fi[1:0]] ^ ~cs_c[fi[1:0]] ^ AW'(2);
+            nc      = ((~cs_s[fi[1:0]] & ~cs_c[fi[1:0]]) |
+                       ((~cs_s[fi[1:0]] | ~cs_c[fi[1:0]]) & AW'(2))) << 1;
+            sum     = add_ks(cs_s[fi[1:0]], cs_c[fi[1:0]], 1'b0);
+            neg     = add_ks(ns, nc, 1'b0);
             fa_v    <= 1'b1;
             fa_col  <= fi[1:0];
             fa_neg  <= sum[AW-1];
