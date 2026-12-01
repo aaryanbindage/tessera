@@ -4,8 +4,9 @@
 #   sh syn/sky130.sh <liberty> [block ...]
 # Delay is ABC's static timing on the mapped logic between flip-flops
 # (stime), excluding clock-to-q, setup and wires: add ~0.5 ns plus routing.
-# No buffering here: without placement, ABC chains buffers on high-fanout
-# nets; the physical flow builds buffer trees instead.
+# Caveat: without placement, ABC buffers high-fanout nets as chains (and
+# without buffering, unbuffered loads look far worse), so blocks with very
+# wide fanout (the matrix unit) need placement-aware timing (OpenROAD).
 LIB=$1; shift
 BLOCKS=${*:-"tcu_rrarb tcu_lsu tcu_memarb tcu_fpu tcu_fma"}
 mkdir -p build/sky130
@@ -23,7 +24,7 @@ plugin -i slang
 read_slang -I rtl $P --top $top $(ls rtl/*.sv | tr '\n' ' ')
 synth -flatten -booth -top $top
 dfflibmap -liberty $LIB
-abc -D 5000 -liberty $LIB -dont_use *lpflow* -script +strash;dc2;map,-D,5000;topo;stime,-p
+abc -D 5000 -liberty $LIB -dont_use *lpflow* -script +strash;dc2;map,-D,5000;topo;buffer;upsize,-D,5000;dnsize,-D,5000;stime,-p
 opt_clean
 tee -q -o build/sky130/$top.stat stat -liberty $LIB
 YS

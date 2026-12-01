@@ -38,7 +38,7 @@ add clock-to-q, setup and wires (roughly 1–2 ns at this node).
 |---|---|---|
 | FP32 FMA, one lane (×8) | 0.056 mm² | 6.7 ns |
 | Vector ALU, 8 lanes | 0.31 mm² | 7.4 ns |
-| Matrix unit, sequential | see `docs/microarchitecture.md` | |
+| Matrix unit, sequential, per 8 lanes | 0.58 mm² | not yet known: needs placement-aware timing (see below) |
 | Load/store unit | 0.019 mm² | 1.2 ns |
 | Memory arbiter | 0.005 mm² | 1.4 ns |
 | Round-robin arbiter (12) | 0.001 mm² | 2.7 ns |
@@ -61,8 +61,11 @@ far ran out of memory. That is step 2 below.
    ```
 
    Look at the worst path. Known long paths to watch: the E stage (decode,
-   register read, vector ALU, scratch, branch in one cycle) and the 24×24
-   multiplier in the FMA.
+   register read, vector ALU, scratch, branch in one cycle), the 24×24
+   multiplier in the FMA, and the matrix unit's term counter, which drives
+   the selects of four 532-bit placement shifters. Pre-placement ABC timing
+   cannot judge that last one (it chains buffers on high-fanout nets); if
+   OpenROAD shows it failing, register a copy of the shift amount per column.
 
 3. **SRAM macro.** Clone `efabless/sky130_sram_macros` and use
    `sky130_sram_2kbyte_1rw1r_32x512_8` (LEF, GDS, liberty, Verilog). Check
