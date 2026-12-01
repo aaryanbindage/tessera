@@ -12,7 +12,6 @@ import argparse
 import os
 import random
 import struct
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -98,13 +97,7 @@ def main():
 
     c = rt.Cfg(args.config, rt.CONFIGS[args.config])
     os.makedirs(rt.BUILD, exist_ok=True)
-    vvp = os.path.join(rt.BUILD, f"demo_{c.name}.vvp")
-    srcs = [os.path.join(rt.ROOT, "rtl", f) for f in rt.RTL] + [os.path.join(rt.ROOT, "tb", "tb_tcu.sv")]
-    res = subprocess.run([rt.find_tool("iverilog"), "-g2012", "-I", os.path.join(rt.ROOT, "rtl"),
-                          "-o", vvp] + [f"-Ptb_tcu.{k}={v}" for k, v in c.params.items()] + srcs,
-                         capture_output=True, text=True)
-    if res.returncode:
-        sys.exit(res.stderr)
+    vvp = rt.build(c)
 
     ok, msg, cycles, instret, hits = rt.run_one(vvp, c, "demo_mandelbrot", program(c.L, args.maxit),
                                                [], c.W, random.Random(1), lat=10, jitter=4)

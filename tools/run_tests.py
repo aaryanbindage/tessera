@@ -30,13 +30,17 @@ BUILD = os.path.join(ROOT, "build")
 IMEM_DEPTH = 256
 M32 = 0xFFFFFFFF
 RTL = ["tcu_fpu.sv", "tcu_fma.sv", "tcu_fmau.sv", "tcu_valu.sv", "tcu_mxu.sv", "tcu_scratch.sv", "tcu_lsu.sv",
-       "tcu_rrarb.sv", "tcu_core.sv", "tcu_memarb.sv", "tcu_l1.sv", "tcu_cu.sv"]
+       "tcu_rrarb.sv", "tcu_core.sv", "tcu_memarb.sv", "tcu_l1.sv", "tcu_cu.sv",
+       "tcu_sram.sv", "tcu_gmem.sv", "tessera_tc.sv"]
 
 CONFIGS = {
     "quad": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, L1_SETS=0,
                  random=40),
     "cu4": dict(LANES=8, NWAVES=3, NQUAD=4, SCRATCH_WORDS=4096, GMEM_WORDS=16384, L1_SETS=16,
                 random=30),
+    # test chip: everything driven through the Wishbone port (tb_tc)
+    "tc": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, L1_SETS=16,
+               random=30, TB="tb_tc"),
     "prod": dict(LANES=32, NWAVES=12, NQUAD=4, SCRATCH_WORDS=65536, GMEM_WORDS=262144,
                  L1_SETS=64, random=6),
 }
@@ -52,7 +56,8 @@ class Cfg:
         self.scratch = d["SCRATCH_WORDS"]
         self.gmem = d["GMEM_WORDS"]
         self.random = d["random"]
-        self.params = {k: v for k, v in d.items() if k != "random"}
+        self.tb = d.get("TB", "tb_tcu")
+        self.params = {k: v for k, v in d.items() if k not in ("random", "TB")}
 
 
 def find_tool(name):
@@ -68,9 +73,9 @@ def find_tool(name):
 def build(cfg):
     os.makedirs(BUILD, exist_ok=True)
     out = os.path.join(BUILD, f"tb_{cfg.name}.vvp")
-    srcs = [os.path.join(ROOT, "rtl", f) for f in RTL] + [os.path.join(ROOT, "tb", "tb_tcu.sv")]
-    params = [f"-Ptb_tcu.{k}={v}" for k, v in cfg.params.items()]
-    res = subprocess.run([find_tool("iverilog"), "-g2012", "-I", os.path.join(ROOT, "rtl"),
+    srcs = [os.path.join(ROOT, "rtl", f) for f in RTL] + [os.path.join(ROOT, "tb", cfg.tb + ".sv")]
+    params = [f"-P{cfg.tb}.{k}={v}" for k, v in cfg.params.items()]
+    res = subprocess.run([find_tool("iverilog"), "-g2012", "-s", cfg.tb, "-I", os.path.join(ROOT, "rtl"),
                           "-o", out] + params + srcs, capture_output=True, text=True)
     if res.returncode:
         sys.exit("iverilog failed:\n" + res.stderr)
@@ -806,6 +811,8 @@ def run_one(vvp, c, name, asm, mem_init, nwaves, rng, lat=3, jitter=0, check=Non
                          capture_output=True, text=True)
     log = res.stdout + res.stderr
     m = re.search(r"TCU_RESULT cycles=(\d+) instret=(\d+) l1_hits=(\d+)", log)
+    if "TCU_ERROR" in log:
+        return False, log[log.index("TCU_ERROR"):][:200], 0, 0, 0
     if "TCU_TIMEOUT" in log or not m:
         return False, "timeout or no result: " + log[-300:], 0, 0, 0
     cycles, instret, hits = int(m.group(1)), int(m.group(2)), int(m.group(3))
