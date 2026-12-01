@@ -41,6 +41,10 @@ CONFIGS = {
     # test chip: everything driven through the Wishbone port (tb_tc)
     "tc": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, L1_SETS=16,
                random=30, TB="tb_tc"),
+    # same, with the global-memory banks as SkyWater 130 OpenRAM macro models
+    "tc_sram": dict(LANES=8, NWAVES=4, NQUAD=1, SCRATCH_WORDS=1024, GMEM_WORDS=4096, L1_SETS=16,
+                    random=10, TB="tb_tc", DEFINES=["TESSERA_SKY130_SRAM"],
+                    EXTRA=["caravel/macros/sky130_sram_2kbyte_1rw1r_32x512_8.sim.v"]),
     "prod": dict(LANES=32, NWAVES=12, NQUAD=4, SCRATCH_WORDS=65536, GMEM_WORDS=262144,
                  L1_SETS=64, random=6),
 }
@@ -57,7 +61,9 @@ class Cfg:
         self.gmem = d["GMEM_WORDS"]
         self.random = d["random"]
         self.tb = d.get("TB", "tb_tcu")
-        self.params = {k: v for k, v in d.items() if k not in ("random", "TB")}
+        self.defines = d.get("DEFINES", [])
+        self.extra = d.get("EXTRA", [])
+        self.params = {k: v for k, v in d.items() if k not in ("random", "TB", "DEFINES", "EXTRA")}
 
 
 def find_tool(name):
@@ -73,8 +79,9 @@ def find_tool(name):
 def build(cfg):
     os.makedirs(BUILD, exist_ok=True)
     out = os.path.join(BUILD, f"tb_{cfg.name}.vvp")
-    srcs = [os.path.join(ROOT, "rtl", f) for f in RTL] + [os.path.join(ROOT, "tb", cfg.tb + ".sv")]
-    params = [f"-P{cfg.tb}.{k}={v}" for k, v in cfg.params.items()]
+    srcs = ([os.path.join(ROOT, "rtl", f) for f in RTL] + [os.path.join(ROOT, f) for f in cfg.extra] +
+            [os.path.join(ROOT, "tb", cfg.tb + ".sv")])
+    params = [f"-P{cfg.tb}.{k}={v}" for k, v in cfg.params.items()] + [f"-D{d}" for d in cfg.defines]
     res = subprocess.run([find_tool("iverilog"), "-g2012", "-s", cfg.tb, "-I", os.path.join(ROOT, "rtl"),
                           "-o", out] + params + srcs, capture_output=True, text=True)
     if res.returncode:

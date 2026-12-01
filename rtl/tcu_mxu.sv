@@ -1,4 +1,4 @@
-// Matrix unit for one 8-lane group. One output row per cycle, 4 cycles per MMA.
+// Matrix unit for one 8-lane group.
 //
 //   kind 0 (int8):  C[4x4 int32] += A[4x8 int8] x B[8x4 int8]      wrapping
 //   kind 1 (fp16):  C[4x4 fp32]   = C + A[4x4 fp16] x B[4x4 fp16]
@@ -14,6 +14,15 @@
 // inf x 0 and inf - inf give the default NaN 0x7FC00000; an exact zero sum is
 // +0. The accumulator spans every product and C exactly: its LSB is 2^-266
 // (smallest bf16 product) and it holds sums up to 2^525.
+//
+// Schedule. int8: one output row per cycle, 4 cycles. FP: per output row,
+// the four columns accumulate in parallel, one term per cycle (C, then each
+// product), in carry-save form, so a step is a placement shift and one 3:2
+// compressor with no carry chain. A finalize pipeline shared by the columns
+// then resolves (A: add, sign, magnitude) and rounds (B: leading-zero count,
+// shift, round), one column per cycle. Cycles per row: K + 1 + 5 for K
+// elements per row (4, 8 or 16), so an MMA takes 40 (FP16/BF16), 56 (FP8) or
+// 88 (FP4) cycles.
 //
 // Operand layout (8 lanes x 32 bits = 256 bits per vector register):
 //   A row r    = a[64*r +: 64]: element k at bit w*k for w-bit elements
@@ -90,98 +99,212 @@ module tcu_mxu (
             10'(((e == 0) ? 1 : e) - bias - fb)};
   endfunction
 
-  // round_fp32(c + sum_k x[k] * w[k]) over the 4, 8 or 16 elements of a
-  // 64-bit row and column.
-  function automatic logic [31:0] dotf(input logic [63:0] x, input logic [63:0] w,
-                                       input logic [31:0] c, input logic [2:0] fk);
-    logic              any_nan, pos_inf, neg_inf, nx, ix, zx, nw, iw, zw, s;
-    logic [10:0]       mx, mw;
-    logic [21:0]       p;
-    logic [23:0]       ux, uw;
-    int                lx, lw, ec, msb, ulp, r, expf, eb;
-    logic signed [AW-1:0] sum, t;
-    logic [AW-1:0]     mag;
-    logic [24:0]       mant;
-    logic              guard, sticky;
-
-    any_nan = (c[30:23] == 8'hFF) && (c[22:0] != 23'd0);
-    pos_inf = (c[30:23] == 8'hFF) && (c[22:0] == 23'd0) && !c[31];
-    neg_inf = (c[30:23] == 8'hFF) && (c[22:0] == 23'd0) &&  c[31];
-
-    // C as a fixed-point term (its LSB is at 2^(ec - 150)).
-    ec  = (c[30:23] == 8'd0) ? 1 : int'(c[30:23]);
-    t   = AW'({c[30:23] != 8'd0, c[22:0]}) << (ec - 150 + LSB);
-    sum = (c[30:23] == 8'hFF) ? '0 : (c[31] ? -t : t);
-
-    eb = ebits(fk);
-    for (int k = 0; k < 16; k++) begin
-      if (k * eb >= 64) break;
-      ux = elem_unpack(16'((x >> (k * eb)) & ((64'd1 << eb) - 64'd1)), fk);
-      uw = elem_unpack(16'((w >> (k * eb)) & ((64'd1 << eb) - 64'd1)), fk);
-      {nx, ix, zx, mx} = ux[23:10];
-      {nw, iw, zw, mw} = uw[23:10];
-      lx = int'($signed(ux[9:0]));
-      lw = int'($signed(uw[9:0]));
-      s = x[k*eb + eb - 1] ^ w[k*eb + eb - 1];
-      if (nx || nw || (ix && zw) || (iw && zx)) any_nan = 1'b1;
-      else if (ix || iw) begin
-        if (s) neg_inf = 1'b1;
-        else   pos_inf = 1'b1;
-      end else begin
-        p   = mx * mw;
-        t   = AW'(p) << (lx + lw + LSB);
-        sum = s ? sum - t : sum + t;
+  // Leading zeros of x (1024 bits, by halving); 1023 for x == 0.
+  function automatic logic [9:0] lzc1024(input logic [1023:0] x);
+    logic [1023:0] v;
+    logic [9:0]    n;
+    v = x;
+    n = '0;
+    for (int j = 9; j >= 0; j--) begin
+      if ((v & ~({1024{1'b1}} >> (1 << j))) == '0) begin
+        n[j] = 1'b1;
+        v    = v << (1 << j);
       end
     end
+    return n;
+  endfunction
 
-    if (any_nan || (pos_inf && neg_inf)) return QNAN;
-    if (pos_inf) return 32'h7F800000;
-    if (neg_inf) return 32'hFF800000;
-    if (sum == '0) return 32'd0;
+  // ---------------------------------------------------------------- control
+  typedef enum logic [1:0] {S_IDLE, S_INT, S_ACC, S_FIN} state_t;
+  state_t     state;
+  logic [4:0] k;       // S_ACC: 0 = C term, 1..K = element k-1
+  logic [2:0] fi;      // S_FIN: column entering stage A (0-3); 4 drains stage B
+  logic [4:0] kmax;
 
-    mag = sum[AW-1] ? -sum : sum;
-    msb = 0;
-    for (int i = 0; i < AW; i++) if (mag[i]) msb = i;
+  always_comb
+    case (kind_q)
+      KIND_FP16, KIND_BF16: kmax = 5'd4;
+      KIND_E2M1:            kmax = 5'd16;
+      default:              kmax = 5'd8;
+    endcase
+
+  // ---------------------------------------------------------------- accumulate
+  logic [AW-1:0] cs_s [0:3], cs_c [0:3];   // carry-save accumulators: value = s + c
+  logic [3:0]    f_nan, f_pinf, f_ninf;
+  logic [AW-1:0] t_val [0:3];
+  logic [3:0]    t_neg, t_nan, t_pinf, t_ninf;
+
+  // The term each column adds this cycle: C (k = 0) or one product.
+  always_comb begin : terms
+    for (int col = 0; col < 4; col++) begin
+      logic [31:0] cw;
+      logic [63:0] xr, wc;
+      logic [23:0] ux, uw, v;
+      logic        nx, ix, zx, nw, iw, zw, sg;
+      logic [10:0] mx, mw;
+      int          eb, sh, ec, e0;
+      cw  = acc[32*(4*row + col) +: 32];
+      xr  = a_q[64*row +: 64];
+      wc  = b_q[64*col +: 64];
+      eb  = ebits(kind_q);
+      e0  = (int'(k) - 1) * eb;
+      v   = '0;
+      sh  = 0;
+      sg  = 1'b0;
+      ux  = '0;
+      uw  = '0;
+      ec  = 0;
+      {nx, ix, zx, mx, nw, iw, zw, mw} = '0;
+      t_nan[col]  = 1'b0;
+      t_pinf[col] = 1'b0;
+      t_ninf[col] = 1'b0;
+      if (k == 5'd0) begin
+        // C as a fixed-point term (its LSB is at 2^(ec - 150))
+        ec = (cw[30:23] == 8'd0) ? 1 : int'(cw[30:23]);
+        if (cw[30:23] == 8'hFF) begin
+          t_nan[col]  = cw[22:0] != 23'd0;
+          t_pinf[col] = cw[22:0] == 23'd0 && !cw[31];
+          t_ninf[col] = cw[22:0] == 23'd0 &&  cw[31];
+        end else begin
+          v  = {cw[30:23] != 8'd0, cw[22:0]};
+          sh = ec - 150 + LSB;
+          sg = cw[31];
+        end
+      end else begin
+        ux = elem_unpack(16'((xr >> e0) & ((64'd1 << eb) - 64'd1)), kind_q);
+        uw = elem_unpack(16'((wc >> e0) & ((64'd1 << eb) - 64'd1)), kind_q);
+        {nx, ix, zx, mx} = ux[23:10];
+        {nw, iw, zw, mw} = uw[23:10];
+        sg = xr[e0 + eb - 1] ^ wc[e0 + eb - 1];
+        if (nx || nw || (ix && zw) || (iw && zx)) t_nan[col] = 1'b1;
+        else if (ix || iw) begin
+          t_pinf[col] = !sg;
+          t_ninf[col] =  sg;
+        end else begin
+          v  = 24'(mx * mw);
+          sh = int'($signed(ux[9:0])) + int'($signed(uw[9:0])) + LSB;
+        end
+      end
+      t_val[col] = AW'(v) << sh;
+      t_neg[col] = sg;                     // (a negated zero term is still zero)
+    end
+  end
+
+  // ---------------------------------------------------------------- finalize
+  // Stage A registers one column's resolved sign and magnitude; stage B
+  // rounds it to binary32.
+  logic [1:0]    fa_col;
+  logic          fa_v, fa_neg, fa_zero, fa_nan, fa_pinf, fa_ninf;
+  logic [AW-1:0] fa_mag;
+  logic [31:0]   fb_y;
+
+  always_comb begin : round
+    int          msb, ulp, r, expf;
+    logic [24:0] mant;
+    logic        guard, sticky;
+    msb    = AW - 1 - int'(lzc1024({fa_mag, (1024 - AW)'(0)}));
     ulp    = (msb - LSB - 23 > -149) ? msb - LSB - 23 : -149;
     r      = ulp + LSB;                   // always >= 117, so guard bits exist
-    mant   = 25'(mag >> r);
-    guard  = mag[r-1];
-    sticky = |(mag & ((AW'(1) << (r - 1)) - AW'(1)));
+    mant   = 25'(fa_mag >> r);
+    guard  = fa_mag[r-1];
+    sticky = |(fa_mag & ((AW'(1) << (r - 1)) - AW'(1)));
     mant   = mant + 25'(guard & (sticky | mant[0]));
     if (mant[24]) begin
       mant = mant >> 1;
       ulp  = ulp + 1;
     end
     expf = mant[23] ? ulp + 150 : 0;
-    if (expf >= 255) return {sum[AW-1], 8'hFF, 23'd0};
-    return {sum[AW-1], expf[7:0], mant[22:0]};
-  endfunction
+    if (fa_nan || (fa_pinf && fa_ninf)) fb_y = QNAN;
+    else if (fa_pinf)                   fb_y = 32'h7F800000;
+    else if (fa_ninf)                   fb_y = 32'hFF800000;
+    else if (fa_zero)                   fb_y = 32'd0;
+    else if (expf >= 255)               fb_y = {fa_neg, 8'hFF, 23'd0};
+    else                                fb_y = {fa_neg, expf[7:0], mant[22:0]};
+  end
 
+  // ---------------------------------------------------------------- sequencer
   always_ff @(posedge clk) begin
     done <= 1'b0;
+    fa_v <= 1'b0;
     if (rst) begin
-      busy <= 1'b0;
-      row  <= 2'd0;
-    end else if (start && !busy) begin
-      a_q    <= a;
-      b_q    <= b;
-      acc    <= {c_hi, c_lo};
-      kind_q <= kind;
-      row    <= 2'd0;
-      busy   <= 1'b1;
-    end else if (busy) begin
-      for (int c = 0; c < 4; c++) begin
-        if (kind_q >= KIND_FP16 && kind_q <= KIND_E2M1)
-          acc[32*(4*row + c) +: 32] <= dotf(a_q[64*row +: 64], b_q[64*c +: 64],
-                                            acc[32*(4*row + c) +: 32], kind_q);
-        else
-          acc[32*(4*row + c) +: 32] <= acc[32*(4*row + c) +: 32] + dot8(a_q[64*row +: 64], b_q[64*c +: 64]);
-      end
-      row <= row + 2'd1;
-      if (row == 2'd3) begin
-        busy <= 1'b0;
-        done <= 1'b1;
-      end
+      state <= S_IDLE;
+      busy  <= 1'b0;
+    end else begin
+      case (state)
+        S_IDLE:
+          if (start) begin
+            a_q    <= a;
+            b_q    <= b;
+            acc    <= {c_hi, c_lo};
+            kind_q <= kind;
+            row    <= 2'd0;
+            k      <= 5'd0;
+            busy   <= 1'b1;
+            if (kind >= KIND_FP16 && kind <= KIND_E2M1) state <= S_ACC;
+            else                                         state <= S_INT;
+          end
+
+        S_INT: begin
+          for (int c = 0; c < 4; c++)
+            acc[32*(4*row + c) +: 32] <= acc[32*(4*row + c) +: 32] + dot8(a_q[64*row +: 64], b_q[64*c +: 64]);
+          row <= row + 2'd1;
+          if (row == 2'd3) begin
+            busy  <= 1'b0;
+            done  <= 1'b1;
+            state <= S_IDLE;
+          end
+        end
+
+        S_ACC: begin
+          for (int c = 0; c < 4; c++) begin
+            logic [AW-1:0] s0, c0, t;
+            s0 = (k == 5'd0) ? '0 : cs_s[c];
+            c0 = (k == 5'd0) ? '0 : cs_c[c];
+            t  = t_neg[c] ? ~t_val[c] : t_val[c];    // -x = ~x + 1; the 1 enters as a carry
+            cs_s[c]   <= s0 ^ c0 ^ t;
+            cs_c[c]   <= (((s0 & c0) | (s0 & t) | (c0 & t)) << 1) | AW'(t_neg[c]);
+            f_nan[c]  <= (k != 5'd0 && f_nan[c])  || t_nan[c];
+            f_pinf[c] <= (k != 5'd0 && f_pinf[c]) || t_pinf[c];
+            f_ninf[c] <= (k != 5'd0 && f_ninf[c]) || t_ninf[c];
+          end
+          if (k == kmax) begin
+            fi    <= 3'd0;
+            state <= S_FIN;
+          end
+          k <= k + 5'd1;
+        end
+
+        S_FIN: begin
+          if (fi < 3'd4) begin : stage_a
+            logic [AW-1:0] sum, neg;
+            sum     = cs_s[fi[1:0]] + cs_c[fi[1:0]];
+            neg     = ~cs_s[fi[1:0]] + ~cs_c[fi[1:0]] + AW'(2);   // -(s + c)
+            fa_v    <= 1'b1;
+            fa_col  <= fi[1:0];
+            fa_neg  <= sum[AW-1];
+            fa_mag  <= sum[AW-1] ? neg : sum;
+            fa_zero <= sum == '0;
+            fa_nan  <= f_nan[fi[1:0]];
+            fa_pinf <= f_pinf[fi[1:0]];
+            fa_ninf <= f_ninf[fi[1:0]];
+          end
+          if (fa_v) acc[32*(4*int'(row) + int'(fa_col)) +: 32] <= fb_y;   // stage B
+          fi <= fi + 3'd1;
+          if (fi == 3'd4) begin
+            row <= row + 2'd1;
+            k   <= 5'd0;
+            if (row == 2'd3) begin
+              busy  <= 1'b0;
+              done  <= 1'b1;
+              state <= S_IDLE;
+            end else begin
+              state <= S_ACC;
+            end
+          end
+        end
+
+        default: state <= S_IDLE;
+      endcase
     end
   end
 
