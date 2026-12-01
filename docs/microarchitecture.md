@@ -24,7 +24,8 @@ barrier. It is parameterised; the tests run it in two configurations:
 | Matrix unit | INT8 4×8×4 or FP16/BF16 4×4×4 per 8 lanes | 4 groups per quadrant | 256 FP16 FMA/clk per quadrant |
 | FP32 FMA | 3-stage pipeline per lane | same | 4 stages at target clock |
 | Tile scratch | 4 KB, 8 banks | 256 KB, 32 banks | 256 KB per CU, 32 banks |
-| Instructions in flight per wave | 1 | 1 | up to 4 with a scoreboard |
+| Instructions in flight per wave | 1 in pipeline + any number of long ops (scoreboard) | same | same |
+| L1 data cache | none (`quad`), 16 lines (`cu4`) | 64 lines × 128 B = 8 KB | 128 KB per CU |
 | Global memory port | 1 outstanding request per wave, in-order responses | same, round-robin over quadrants | 64 outstanding misses per CU |
 | Texture, ray tracing, ROP | none | none | see section 5 |
 
@@ -98,24 +99,34 @@ freely.
  │ (RR)     │   │ scratch access · branch resolve  │   │ set wave ready│
  │ read imem│   │ start LSU / MXU or replay        │   │               │
  └──────────┘   └────────────┬─────────────────────┘   └───────────────┘
-                             │ long ops park the wave until completion
-                      ┌──────┴──────┐      ┌─────────────┐
-                      │ LSU         │      │ MXU         │
-                      │ global mem  │      │ 4 cycles    │
-                      └─────────────┘      └─────────────┘
+                             │ long ops complete later; scoreboard tracks them
+               ┌─────────────┼───────────────────┐
+        ┌──────┴──────┐ ┌────┴────────┐ ┌────────┴────┐
+        │ LSU         │ │ FMA pipe    │ │ MXU         │
+        │ global mem  │ │ 3 cycles    │ │ 4 cycles    │
+        └─────────────┘ └─────────────┘ └─────────────┘
 ```
 
 - **Wave selection.** A round-robin arbiter picks one ready wave per cycle,
-  starting after the last one picked. A wave is ready when it is active, not
-  waiting at a barrier, and has no instruction in flight.
-- **One instruction in flight per wave.** This removes every intra-wave hazard,
-  so there is no forwarding network or scoreboard. The pipeline stays full when
-  3 or more waves are ready, giving one instruction per cycle. This is the
-  latency-hiding model GPUs use, taken to its simplest form.
-- **Long operations.** Global loads and stores go to the LSU and MMAs to the
-  MXU. The wave's pc advances, but the wave stays parked until the unit writes
-  back. If the unit is busy, the instruction is **replayed**: it becomes a
-  bubble, the pc does not advance and the wave is re-picked a cycle later.
+  starting after the last one picked (`tcu_rrarb`, proven starvation-free).
+  A wave is ready when it is active, not waiting at a barrier, and has no
+  instruction in the F/E/W pipeline.
+- **One instruction per wave in the pipeline.** Results written in W are
+  never needed by the same wave's next instruction before W completes, so
+  there is no forwarding network. The pipeline stays full when 3 or more
+  waves are ready, giving one instruction per cycle.
+- **Long operations and the scoreboard.** Global loads and stores go to the
+  LSU, FP add/mul/FMA to the FMA pipeline and MMAs to the MXU. The wave keeps
+  issuing. Each wave has a pending bit per scalar and vector register: a long
+  op sets its destination's bit at issue and its completion clears it. An
+  instruction whose register fields name a pending register is **replayed**
+  (read-after-write and write-after-write); operands are read at issue, so
+  write-after-read cannot occur. A replay is a bubble: the pc does not advance
+  and the wave is re-picked later. Busy units and a lost scratch arbitration
+  also replay.
+- **Barriers and memory.** `bar` replays until the wave has no long op in
+  flight (stores included), so every access before a barrier has entered the
+  memory system's single ordered stream before any wave passes it.
 - **Masking.** Each wave has a lane mask. Vector writes, stores and reductions
   only affect active lanes.
 - **Barrier.** `bar` sets the wave's barrier bit. When every active wave has
@@ -155,6 +166,10 @@ cycle: 4 outputs × 8 MACs = 32 INT8 MACs per cycle. The result returns after 4
 cycles. A is row-major and B column-major, so row r of A and column c of B are
 the same 64-bit slice shape and one 8-way dot product produces each output.
 
+FP8 (`mma.e4m3`, `mma.e5m2`, k = 8) and FP4 (`mma.e2m1`, k = 16) use the
+same 64-bit slices and the same exact accumulator, with OCP element encodings:
+E4M3 has no infinities and only S.1111.111 is NaN; E2M1 is all finite.
+
 `mma.f16` / `mma.bf16` take 4×4 16-bit tiles (the same 64-bit row and
 column slices) and accumulate into FP32. Each output is an exact dot product:
 products are formed exactly and added with C in a 532-bit fixed-point
@@ -164,7 +179,7 @@ bit-reproducible across tilings. The exact accumulator is wide: production
 would keep the exact semantics with a narrower alignment window plus sticky
 logic, proven equivalent against this datapath.
 
-Production tensor blocks add FP8 and FP4 and are 8× wider per quadrant.
+Production tensor blocks are 8× wider per quadrant and add MX block scaling.
 
 ### 4.4a FP32 FMA pipeline (RTL)
 
@@ -174,6 +189,26 @@ align and add; normalise and round). It accepts one instruction per cycle and
 never stalls. The issuing wave parks until the result is written back, like a
 memory access, and a tag carries the wave, register and lane mask through the
 pipeline. Min/max, compares and conversions stay single-cycle in the VALU.
+
+### 4.6 L1 data cache (RTL)
+
+`tcu_l1` sits between the CU memory arbiter and the global memory port.
+Direct-mapped, lines of LANES words with per-word valid bits, because wide
+accesses may start at any word and touch two lines.
+
+- **Order.** Every request takes a slot in a completion queue and responses
+  leave in request order, so the arbiter can route them with a FIFO. A read
+  hit's data is captured at accept time; it waits behind older misses.
+- **Reads.** A miss is forwarded unchanged and fills the words it returns.
+  If a write to the same sets is accepted while the miss is in flight, the
+  fill is dropped, since its data predates the write.
+- **Writes.** Write-through, no allocate. Words already cached are updated.
+  The write is acknowledged as soon as it is accepted: memory applies writes
+  in order and everything later in this CU's stream observes it. The CU
+  reports done only after the L1 has drained, so the host never sees done
+  before writes reach memory.
+- **Coherence.** One CU only. With several CUs, L1s would need invalidation
+  at kernel boundaries or a directory (section 7).
 
 ### 4.5 Load/store unit (RTL)
 
@@ -290,26 +325,27 @@ command is issued, so PIM never sees stale data.
 |---|---|
 | TVX golden model (`tools/tvx.py`) | done, any lane count and quadrant count |
 | FP32 unit (`tcu_fma`, `tcu_fpu`) against an exact rational reference (`tools/fp32.py`) | 300,000 vectors through the pipelined FMA at full rate, 0 mismatches; reference cross-checked against hardware floats on 372k adds/muls; round-half-up and dropped-sticky mutants caught |
-| FP16/BF16 matrix modes (`tools/test_mxu.py`) | 160,000 dot products, 0 mismatches; 7/7 injected bugs caught (rounding, sticky, alignment, subnormal clamp, inf−inf, zero sign, BF16 subnormal exponent) |
+| Matrix FP modes FP16/BF16/E4M3/E5M2/E2M1 (`tools/test_mxu.py`) | 0 mismatches against the exact reference; 12/12 injected bugs caught (rounding, sticky, alignment, subnormal clamp, inf−inf, zero sign, exponents, E4M3/E2M1 specials, FP4 width, format mixup) |
 | Formal proofs (SymbiYosys, k-induction): `tcu_lsu` | no overflow, every in-flight op has a tag, in-order tag return, valid/ready stability; 5/5 injected bugs fail the proof |
+| Formal proofs: `tcu_rrarb` (wave scheduler, scratch arbiter) | one-hot grants to requesters only; starvation freedom (≤ N−1 other grants); proven for N = 3, 4, 5; N = 12 did not finish in 7 min and is not claimed; 4/4 injected bugs break the proof |
+| Scoreboard | 4/4 injected bugs caught in simulation (barrier not waiting, vector WAW, scalar RAW, MMA high half) |
+| L1 cache | 5/5 injected bugs caught in simulation (stale fill, fill/write race, missing write update, eviction, done before drain) |
 | Formal proofs: `tcu_memarb` (CU memory arbiter) | responses reach the issuing quadrant, none unowed, FIFO capacity, round-robin fairness ≤ NQUAD−1; 4 and 3 quadrants; 5/5 injected bugs fail the proof |
 | Directed tests: vector add, barrier reduction, INT8/FP16/BF16 matmul on MMA, masked ReLU, scratch rotation, barrier exchange, FP32 kernel | pass in `quad`, `cu4` and `prod` configs, at 3-cycle and 20–35-cycle memory latency |
 | Constrained-random differential tests | 500/500 pass (seed 2026), random memory latency and jitter |
 | Mutation check: 8 injected RTL bugs | 6 caught; the 2 survivors remove logically unreachable checks |
 | Verilator lint (`-Wall`) | clean |
 | Yosys synthesis | see README for gate counts |
-| Formal on the scheduler and barrier, coverage collection, timing on a real cell library | not started |
+| Formal proof of the barrier and scoreboard, coverage collection, timing on a real cell library | not started |
 
 ## 14. Next RTL milestones
 
-1. More than one instruction in flight per wave, with a scoreboard, so a
-   single wave can overlap its own memory accesses.
-2. FP8/FP4 matrix modes; a narrower FP accumulator proven equivalent to the
-   exact one.
-3. Banked vector register file with operand collector, replacing the array
-   model.
-4. Formal proofs for the wave scheduler, barrier and scratch arbiter.
-5. CU L1 cache and a mesh router; connect two CUs.
-6. Equivalence check of the pipelined FMA against the combinational reference.
-7. Synthesis and timing against an open PDK (SkyWater 130 or IHP SG13G2) to
-   get real area and frequency numbers.
+1. Banked vector register file with an operand collector, replacing the array
+   model (which today accepts several writes per cycle).
+2. A narrower FP accumulator for the matrix unit, proven equivalent to the
+   exact one; MX block scaling for FP8/FP4.
+3. Formal proofs of the barrier and the scoreboard (on a core with the
+   datapath black-boxed).
+4. Multi-CU: mesh router, L2 slice, and L1 invalidation at kernel boundaries.
+5. Synthesis and timing against an open PDK (SkyWater 130 or IHP SG13G2) with
+   SRAM macros, to get real area and frequency numbers.

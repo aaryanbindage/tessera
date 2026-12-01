@@ -13,7 +13,7 @@ specification.
 | `tools/fp32.py`, `tools/test_fpu.py`, `tools/test_mxu.py` | Exact IEEE-754 reference; FPU and matrix-unit tests |
 | `formal/` | SymbiYosys proofs for the load/store unit and memory arbiter |
 | `tools/run_tests.py` | Directed and constrained-random differential tests |
-| `syn/synth.ys` | Yosys gate-level synthesis script |
+| `syn/synth.ys`, `syn/blocks.sh` | Yosys synthesis: whole CU, and per block with a time limit |
 | `docs/isa.md` | TVX instruction set reference |
 | `docs/microarchitecture.md` | Full-chip microarchitecture, with RTL vs spec status per block |
 
@@ -63,17 +63,45 @@ Directed tests also check against results computed independently in Python.
 
 | Check | Result |
 |---|---|
-| `prod` config (4 × 32 lanes × 12 waves): 10 kernels × 2 memory latencies + 6 random | 26/26 pass |
-| `cu4` config (4 × 8 lanes × 3 waves): directed + 150 random | 170/170 pass |
-| `quad` config (1 × 8 lanes × 4 waves): directed + 500 random (seed 2026) | 520/520 pass |
+| `prod` config (4 × 32 lanes × 12 waves, 64-line L1): 17 kernels × 2 memory speeds + 6 random | 40/40 pass |
+| `cu4` config (4 × 8 lanes × 3 waves, 16-line L1): directed + 150 random | 184/184 pass |
+| `quad` config (1 × 8 lanes × 4 waves, no L1): directed + 500 random (seed 2026) | 534/534 pass |
 | FP32 FMA (pipelined) and FPU vs exact reference | 300,000 vectors, 0 mismatches |
-| FP16/BF16 matrix modes vs exact reference | 160,000 dot products, 0 mismatches |
-| Formal proofs (k-induction): LSU, CU memory arbiter | proven; 10/10 injected bugs break the proofs |
-| Injected-bug checks in simulation | FPU 2/2, MXU 7/7, FMA wake-up and mask 2/2, earlier core 6/8 (2 unreachable) |
+| Matrix FP modes (FP16, BF16, FP8 E4M3/E5M2, FP4 E2M1) vs exact reference | 0 mismatches |
+| Formal proofs (k-induction): LSU, CU memory arbiter, round-robin arbiter (N = 3–5) | proven; 14/14 injected bugs break the proofs |
+| Injected-bug checks in simulation | FPU 2/2, MXU 12/12, FMA wake-up and mask 2/2, scoreboard 4/4, L1 5/5 |
 | Verilator `-Wall` lint, all configs | clean |
 
-Peak observed throughput in `prod`: 3.75 instructions per cycle across the 4
+Slow-memory runs refuse 40–90% of memory requests at random, to exercise
+backpressure and cross-quadrant ordering.
+
+Peak observed throughput in `prod`: 3.76 instructions per cycle across the 4
 quadrants (masked ReLU), 2.1 on a bandwidth-bound vector add.
+
+### Run a program
+
+```sh
+python tools/demo_mandelbrot.py               # FP32 Mandelbrot, checked against the model
+```
+
+On the `cu4` configuration it takes 29,028 cycles for 81,844 instructions
+(2.82 IPC) and matches the golden model word for word.
+
+### Gate counts (generic gates, `sh syn/blocks.sh`)
+
+| Block | Cells | Longest path (logic levels) |
+|---|---|---|
+| `tcu_rrarb` (N = 12) | 256 | 23 |
+| `tcu_memarb` (4 quadrants) | 444 | 11 |
+| `tcu_lsu` (8 lanes) | 937 | 11 |
+| `tcu_fpu` (min/max/compare/convert, one lane) | 1,629 | 68 |
+| `tcu_fma` (one lane, 3 stages) | 11,647 | 202 |
+| `tcu_scratch` (8 lanes, 1K words, flip-flop storage) | 79,303 | 23 |
+| `tcu_l1` (8 lanes, 16 lines, flip-flop storage) | 174,323 | 65 |
+
+No cell library or SRAM macros, so these are structure, not area or speed.
+The FMA's worst stage (202 levels) needs more pipeline stages for a GHz-class
+clock; scratch and L1 counts are dominated by storage that would be SRAM.
 
 ## Status
 

@@ -119,7 +119,7 @@ exception flags.
 | vlds / vsts | 38–39 | `vlds vd, [sa+imm]` | scratch load / store, unit stride |
 | vldg / vstg | 3A–3B | `vldg vd, [sa+imm]` | global load / store, unit stride |
 | mma | 3D | `mma vd, va, vb` | {vd+1, vd} += A × B, see below |
-| bar | 3E | `bar` | wait until every active wave reaches a barrier |
+| bar | 3E | `bar` | wait until this wave's loads, stores, FMAs and MMAs have completed and every active wave reaches a barrier |
 
 ### mma
 
@@ -135,6 +135,15 @@ Larger products are tiled: an 8×16 by 16×8 product is four output tiles of two
 
 With more than 8 lanes, each 8-lane group of the registers is an independent
 `mma` problem, so a 32-lane quadrant does four per instruction.
+
+### mma.e4m3 / mma.e5m2 / mma.e2m1
+
+Same as `mma.f16` but with 8-bit (bits [2:0] = 3, 4) or 4-bit (5) elements:
+A is 4×8 (FP8) or 4×16 (FP4), B is 8×4 or 16×4, packed little-endian in the
+same 64-bit row and column slices. OCP encodings: E4M3 (bias 7, max 448, no
+infinities, S.1111.111 is NaN), E5M2 (bias 15, IEEE-style infinities and
+NaNs), E2M1 (bias 1, max 6, all finite). Accumulation is exact into FP32 with
+one rounding, as for FP16.
 
 ### mma.f16 / mma.bf16
 
