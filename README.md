@@ -109,3 +109,10 @@ clock; scratch and L1 counts are dominated by storage that would be SRAM.
 This is the first block of a chip, not a chip. See section 14 of
 `docs/microarchitecture.md` for the next RTL milestones and the concept page
 for the product-level design.
+
+## License
+
+Tessera is **source-available, not open source**. All rights are reserved:
+you may read it here, but you may not copy, modify, use, simulate, synthesize,
+fabricate, redistribute or train AI models on it without written permission.
+See [LICENSE](LICENSE).
