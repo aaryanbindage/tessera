@@ -1,0 +1,71 @@
+Tessera Source-Available License
+All Rights Reserved
+
+Copyright (c) 2026 aaryanbindage. All rights reserved.
+
+"Tessera" means everything in this repository: the RTL, the TVX instruction set
+architecture, the golden model, the verification suite, the tools, the scripts,
+the documentation and the microarchitecture, in any form, and anything derived
+from them.
+
+1. What you may do
+
+   You may view Tessera on GitHub and read it to learn from it. Viewing and
+   forking within GitHub are permitted only to the extent that GitHub's Terms
+   of Service require for public repositories. A fork is still covered by this
+   license, and no other right comes with it.
+
+2. What you may not do
+
+   Without the copyright holder's prior written permission, you may not, in
+   whole or in part:
+
+   a. copy, reproduce or download Tessera, except as section 1 allows;
+   b. modify, translate or adapt it, or make works derived from it, including
+      reimplementing the TVX instruction set architecture or the
+      microarchitecture;
+   c. distribute, publish, sublicense, sell, rent, lend or otherwise make it
+      available to anyone;
+   d. use it in any way, including simulating, synthesizing, emulating, running
+      it on an FPGA, or including it in any product, service, design or
+      research;
+   e. fabricate, tape out or manufacture any integrated circuit, or produce any
+      FPGA bitstream, mask set or other hardware, from it or from anything
+      derived from it;
+   f. use it to train, fine-tune, evaluate or otherwise develop any machine
+      learning or artificial intelligence model or dataset;
+   g. use it as the basis of any patent application, or to contest the
+      copyright holder's rights in it;
+   h. remove or change this license or any copyright notice.
+
+3. No other rights
+
+   No license is granted under any patent, trademark, mask work right or other
+   intellectual property right, whether expressly, by implication, by estoppel
+   or otherwise. All rights not expressly granted are reserved. The name
+   "Tessera" and the TVX name may not be used to endorse or promote anything.
+
+4. Termination
+
+   Any breach of this license ends all permission under it immediately and
+   automatically. You must then stop all use and destroy every copy of Tessera
+   in your possession or control.
+
+5. Permission
+
+   To ask for permission to do anything section 2 prohibits, contact the
+   copyright holder through https://github.com/aaryanbindage. Permission is
+   valid only if it is given in writing.
+
+6. No warranty and no liability
+
+   TESSERA IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+   IN CONNECTION WITH TESSERA OR THE USE OF OR OTHER DEALINGS IN TESSERA.
+
+Third-party names and specifications mentioned in the documentation (including
+SkyWater, OpenRAM, efabless and Arm) belong to their owners and are not covered
+by this license.
