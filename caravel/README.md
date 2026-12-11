@@ -48,6 +48,13 @@ far ran out of memory. That is step 2 below.
 
 ## Runbook (macOS, Apple silicon, 64 GB)
 
+0. **One-command check.** `./mac/run_all.sh` downloads OSS CAD Suite and the
+   sky130 liberty into `~/tools`. It then runs the full regression,
+   random-program soaks, formal proofs, per-block and whole-core sky130
+   synthesis, and the netlist export, all in parallel. It writes
+   `build/mac/summary.md`. Use `--quick` for tests only, and `--push` to commit
+   the summary to `results/` and push it.
+
 1. **Tools.** Install Nix, then OpenLane 2 (LibreLane) from its Nix flake,
    following its documentation. That brings yosys, OpenROAD, Magic, KLayout,
    Netgen and the sky130 PDK through `volare`. Install `iverilog` and

@@ -893,7 +893,11 @@ def main():
     ap.add_argument("--random", type=int, default=None,
                     help="random programs per config (default: quad 40, prod 6)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--build-dir", help="build directory (default build/); separate ones let runs go in parallel")
     args = ap.parse_args()
+    if args.build_dir:
+        global BUILD
+        BUILD = os.path.abspath(args.build_dir)
 
     rng = random.Random(args.seed)
     results = []
